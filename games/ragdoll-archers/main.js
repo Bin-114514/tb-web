@@ -47,14 +47,22 @@ const SOLO_WAVE_DELAY_MS = 1200;
 const $ = (id) => document.getElementById(id);
 
 const ui = {
+  stage: $('stage'),
   canvas: $('gameCanvas'),
   hud: $('hud'),
   topCenterBar: $('topCenterBar'),
+  topRightActions: $('topRightActions'),
   p1Dots: $('p1Dots'),
   p2Dots: $('p2Dots'),
   arenaLabel: $('arenaLabel'),
   soloMeta: $('soloMeta'),
+  btnFullscreen: $('btnFullscreen'),
   btnPause: $('btnPause'),
+  touchControls: $('touchControls'),
+  btnTouchJump: $('btnTouchJump'),
+  btnTouchCrouch: $('btnTouchCrouch'),
+  portraitOverlay: $('portraitOverlay'),
+  btnDismissPortrait: $('btnDismissPortrait'),
   p1HpBar: $('p1HpBar'),
   p1HpText: $('p1HpText'),
   p1StBar: $('p1StBar'),
@@ -419,6 +427,8 @@ let roundTimer = null;
 let rematchVotes = [false, false];
 
 const keys = { crouch: false };
+let keyCrouchHeld = false;
+const touchCrouchPointers = new Set();
 const drag = {
   active: false,
   pointerId: null,
@@ -473,11 +483,62 @@ function showRoundBanner(title, sub) {
 }
 
 function toCanvasCoords(e) {
-  const rect = ui.canvas.getBoundingClientRect();
-  return {
-    x: ((e.clientX - rect.left) / rect.width) * WORLD_W,
-    y: ((e.clientY - rect.top) / rect.height) * WORLD_H,
-  };
+  return renderer.clientToWorld(e.clientX, e.clientY);
+}
+
+function syncCrouch() {
+  const next = keyCrouchHeld || touchCrouchPointers.size > 0;
+  if (ui.btnTouchCrouch) ui.btnTouchCrouch.classList.toggle('active', next);
+  if (next !== keys.crouch) {
+    keys.crouch = next;
+    if (mode === 'client') sendClientInput(true);
+  }
+}
+
+function resetCrouch() {
+  keyCrouchHeld = false;
+  touchCrouchPointers.clear();
+  if (ui.btnTouchCrouch) ui.btnTouchCrouch.classList.remove('active');
+  if (keys.crouch) {
+    keys.crouch = false;
+    if (mode === 'client') sendClientInput(true);
+  }
+}
+
+function setTouchControlsVisible(visible) {
+  if (ui.touchControls) ui.touchControls.classList.toggle('hidden', !visible);
+}
+
+const canFullscreen = Boolean(
+  (document.fullscreenEnabled || document.webkitFullscreenEnabled) &&
+  (document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen)
+);
+
+function syncFullscreenUI() {
+  if (!ui.btnFullscreen) return;
+  const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  ui.btnFullscreen.classList.toggle('is-fullscreen', active);
+  ui.btnFullscreen.setAttribute('aria-pressed', String(active));
+}
+
+function toggleFullscreen() {
+  if (!canFullscreen) return;
+  const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  try {
+    if (active) {
+      const fn = document.exitFullscreen || document.webkitExitFullscreen;
+      if (fn) Promise.resolve(fn.call(document)).catch(() => {});
+    } else {
+      const el = document.documentElement;
+      const fn = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (fn) Promise.resolve(fn.call(el)).catch(() => {});
+    }
+  } catch {}
+}
+
+if (ui.btnFullscreen) {
+  ui.btnFullscreen.classList.toggle('hidden', !canFullscreen);
+  syncFullscreenUI();
 }
 
 function sendClientInput(force = false) {
@@ -826,7 +887,8 @@ function openShopHost(broadcast = true) {
   if (!econ || !world) return;
   phase = 'shop';
   cancelLocalDrag(false);
-  keys.crouch = false;
+  resetCrouch();
+  setTouchControlsVisible(false);
   hideRoundBanner();
   shopReady = [false, false];
   shopCountdown = econ.mode === 'pvp' ? SHOP_PVP_DURATION : 0;
@@ -851,8 +913,9 @@ function closeShopAndStartRoundHost() {
   phase = 'combat';
   shopReady = [false, false];
   cancelLocalDrag(false);
-  keys.crouch = false;
+  resetCrouch();
   if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  setTouchControlsVisible(true);
   renderer.clearEffects();
   renderer.clearDecals();
 
@@ -1012,6 +1075,7 @@ function updateHud(state) {
       victoryShown = true;
       clearRoundTimer();
       hideRoundBanner();
+      setTouchControlsVisible(false);
       rematchVotes = [false, false];
 
       if (isSolo) {
@@ -1134,7 +1198,7 @@ function setPaused(nextPaused) {
   paused = Boolean(nextPaused);
   if (paused) {
     cancelLocalDrag(true);
-    keys.crouch = false;
+    resetCrouch();
     if (ui.pauseModal) ui.pauseModal.classList.remove('hidden');
   } else {
     if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
@@ -1149,8 +1213,11 @@ function showMatchUI() {
   hideRoundBanner();
   if (ui.hud) ui.hud.classList.remove('hidden');
   if (ui.topCenterBar) ui.topCenterBar.classList.remove('hidden');
+  if (ui.topRightActions) ui.topRightActions.classList.remove('hidden');
   if (ui.arrowDock) ui.arrowDock.classList.remove('hidden');
   if (ui.btnPause) ui.btnPause.classList.remove('hidden');
+  if (ui.btnFullscreen) ui.btnFullscreen.classList.toggle('hidden', !canFullscreen);
+  setTouchControlsVisible(phase !== 'shop');
 
   const me = localPlayerId();
   if (ui.btnJumpP1) ui.btnJumpP1.disabled = me !== 0;
@@ -1179,15 +1246,17 @@ function returnToLobby(notice = '') {
   roundBannerKey = '';
   victoryShown = false;
   rematchVotes = [false, false];
-  keys.crouch = false;
+  resetCrouch();
   cancelLocalDrag(false);
   renderer.clearEffects();
   renderer.clearDecals();
 
   if (ui.hud) ui.hud.classList.add('hidden');
   if (ui.topCenterBar) ui.topCenterBar.classList.add('hidden');
+  if (ui.topRightActions) ui.topRightActions.classList.add('hidden');
   if (ui.arrowDock) ui.arrowDock.classList.add('hidden');
   if (ui.btnPause) ui.btnPause.classList.add('hidden');
+  setTouchControlsVisible(false);
   if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
   if (ui.shopModal) ui.shopModal.classList.add('hidden');
   if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
@@ -1522,11 +1591,13 @@ net.onMessage = (msg) => {
       if (msg.snap) applyClientSnapshot(msg.snap);
       if (msg.shop) {
         phase = 'shop';
+        setTouchControlsVisible(false);
         shopStateClient = msg.shop;
         renderShopUI(msg.shop);
         if (ui.shopModal) ui.shopModal.classList.remove('hidden');
       } else {
         phase = 'combat';
+        setTouchControlsVisible(true);
         if (ui.shopModal) ui.shopModal.classList.add('hidden');
       }
       net.send({ t: 'hello', loadout: [...loadoutSlots], randomMode });
@@ -1535,7 +1606,8 @@ net.onMessage = (msg) => {
     } else if (msg.t === 'shop_state') {
       phase = 'shop';
       cancelLocalDrag(false);
-      keys.crouch = false;
+      resetCrouch();
+      setTouchControlsVisible(false);
       hideRoundBanner();
       const prevGold = shopStateClient?.gold?.[1];
       shopStateClient = msg.shop;
@@ -1550,10 +1622,11 @@ net.onMessage = (msg) => {
     } else if (msg.t === 'shop_end') {
       phase = 'combat';
       cancelLocalDrag(false);
-      keys.crouch = false;
+      resetCrouch();
       roundBannerKey = '';
       hideRoundBanner();
       if (ui.shopModal) ui.shopModal.classList.add('hidden');
+      setTouchControlsVisible(true);
       prevSnap = null;
       currSnap = null;
       lastDockArrowId = null;
@@ -1598,11 +1671,13 @@ net.onMessage = (msg) => {
       }
       if (msg.shop) {
         phase = 'shop';
+        setTouchControlsVisible(false);
         shopStateClient = msg.shop;
         renderShopUI(msg.shop);
         if (ui.shopModal) ui.shopModal.classList.remove('hidden');
       } else {
         phase = 'combat';
+        setTouchControlsVisible(true);
         if (ui.shopModal) ui.shopModal.classList.add('hidden');
       }
     } else if (msg.t === 'rv' && Array.isArray(msg.votes)) {
@@ -1612,16 +1687,23 @@ net.onMessage = (msg) => {
   }
 };
 
-// --- Pointer Controls (Reverse-Drag Slingshot) ---
+// --- Pointer Controls (Reverse-Drag Slingshot with Multi-Touch Isolation) ---
+
+ui.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+if (ui.touchControls) {
+  ui.touchControls.addEventListener('contextmenu', (e) => e.preventDefault());
+}
 
 ui.canvas.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 && e.pointerType === 'mouse') return;
+  if (drag.active) return; // Ignore secondary fingers while aiming
   if (mode === 'lobby' || phase === 'shop' || paused || !renderState || renderState.w !== -1) return;
   if (isModalOpen(ui.roomModal) || isModalOpen(ui.pauseModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
 
   const pid = localPlayerId();
   if (!renderState.p?.[pid]?.al) return;
 
+  if (e.pointerType !== 'mouse') e.preventDefault();
   sfx.unlock();
   sfx.resetDraw();
 
@@ -1645,6 +1727,7 @@ ui.canvas.addEventListener('pointerdown', (e) => {
 
 ui.canvas.addEventListener('pointermove', (e) => {
   if (!drag.active || e.pointerId !== drag.pointerId) return;
+  if (e.pointerType !== 'mouse') e.preventDefault();
   const pt = toCanvasCoords(e);
   drag.curX = pt.x;
   drag.curY = pt.y;
@@ -1683,7 +1766,29 @@ function releaseShot(e) {
 }
 
 ui.canvas.addEventListener('pointerup', releaseShot);
-ui.canvas.addEventListener('pointercancel', () => cancelLocalDrag(true));
+ui.canvas.addEventListener('pointercancel', (e) => {
+  if (drag.active && e.pointerId === drag.pointerId) cancelLocalDrag(true);
+});
+ui.canvas.addEventListener('lostpointercapture', (e) => {
+  if (drag.active && e.pointerId === drag.pointerId) cancelLocalDrag(true);
+});
+
+window.addEventListener('blur', () => {
+  cancelLocalDrag(true);
+  resetCrouch();
+});
+
+const handleViewportResize = () => {
+  renderer.resize();
+  syncFullscreenUI();
+};
+window.addEventListener('resize', handleViewportResize, { passive: true });
+window.addEventListener('orientationchange', handleViewportResize, { passive: true });
+document.addEventListener('fullscreenchange', handleViewportResize);
+document.addEventListener('webkitfullscreenchange', handleViewportResize);
+if (typeof ResizeObserver === 'function' && ui.stage) {
+  new ResizeObserver(() => renderer.resize()).observe(ui.stage);
+}
 
 // --- Keyboard & Wheel Controls ---
 
@@ -1713,8 +1818,8 @@ window.addEventListener('keydown', (e) => {
     if (!e.repeat) selectSlot(activeSlot + 1, true);
   } else if (e.code === 'KeyS' || e.code === 'ArrowDown') {
     e.preventDefault();
-    keys.crouch = true;
-    if (mode === 'client') sendClientInput(true);
+    keyCrouchHeld = true;
+    syncCrouch();
   } else if (e.code === 'KeyW' || e.code === 'ArrowUp' || e.code === 'Space') {
     e.preventDefault();
     if (!e.repeat) triggerJump();
@@ -1726,8 +1831,8 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('keyup', (e) => {
   if (e.code === 'KeyS' || e.code === 'ArrowDown') {
-    keys.crouch = false;
-    if (mode === 'client') sendClientInput(true);
+    keyCrouchHeld = false;
+    syncCrouch();
   }
 });
 
@@ -1773,10 +1878,65 @@ if (ui.randomModeToggle) {
 }
 
 if (ui.arrowDock) {
+  ui.arrowDock.addEventListener('pointerdown', (e) => {
+    const btn = e.target.closest('[data-dock-slot]');
+    if (!btn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    selectSlot(Number(btn.dataset.dockSlot) || 0, true);
+  });
   ui.arrowDock.addEventListener('click', (e) => {
+    if (e.detail !== 0) return; // Keyboard activation fallback
     const btn = e.target.closest('[data-dock-slot]');
     if (!btn) return;
     selectSlot(Number(btn.dataset.dockSlot) || 0, true);
+  });
+}
+
+if (ui.btnTouchJump) {
+  let jumpFlashTimer = null;
+  ui.btnTouchJump.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    triggerJump();
+    ui.btnTouchJump.classList.add('active');
+    clearTimeout(jumpFlashTimer);
+    jumpFlashTimer = setTimeout(() => ui.btnTouchJump?.classList.remove('active'), 140);
+  });
+  ui.btnTouchJump.addEventListener('click', (e) => {
+    if (e.detail === 0) triggerJump();
+  });
+}
+
+if (ui.btnTouchCrouch) {
+  ui.btnTouchCrouch.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try { ui.btnTouchCrouch.setPointerCapture(e.pointerId); } catch {}
+    touchCrouchPointers.add(e.pointerId);
+    sfx.unlock();
+    syncCrouch();
+  });
+  const endTouchCrouch = (e) => {
+    if (!touchCrouchPointers.has(e.pointerId)) return;
+    touchCrouchPointers.delete(e.pointerId);
+    syncCrouch();
+  };
+  ui.btnTouchCrouch.addEventListener('pointerup', endTouchCrouch);
+  ui.btnTouchCrouch.addEventListener('pointercancel', endTouchCrouch);
+  ui.btnTouchCrouch.addEventListener('lostpointercapture', endTouchCrouch);
+}
+
+if (ui.btnFullscreen) {
+  ui.btnFullscreen.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleFullscreen();
+  });
+}
+
+if (ui.btnDismissPortrait && ui.portraitOverlay) {
+  ui.btnDismissPortrait.addEventListener('click', () => {
+    ui.portraitOverlay.classList.add('dismissed');
   });
 }
 
@@ -2224,6 +2384,15 @@ window.__runSelfCheck = () => {
   settleRoundEconomy(testEcon, 'pvp', { winnerId: 0, winReason: '击倒获胜', archers: eqWorld.archers });
   if (testEcon.gold[1] !== 160) {
     throw new Error(`PvP loss-streak #2 bonus mismatch (gold=${testEcon.gold[1]})`);
+  }
+
+  // 7. Viewport coordinate mapping sanity check.
+  const rect = ui.canvas.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    const centerPt = renderer.clientToWorld(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+    if (Math.abs(centerPt.x - WORLD_W * 0.5) > 0.5 || Math.abs(centerPt.y - WORLD_H * 0.5) > 0.5) {
+      throw new Error(`clientToWorld center mismatch (${centerPt.x.toFixed(1)}, ${centerPt.y.toFixed(1)})`);
+    }
   }
 
   return {

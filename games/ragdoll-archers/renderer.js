@@ -196,28 +196,73 @@ export class GameRenderer {
     this.lastArenaIndex = 0;
     this.focusPoint = { x: WORLD_W * 0.5, y: WORLD_H * 0.5 };
     this.cam = { x: WORLD_W * 0.5, y: WORLD_H * 0.5, zoom: 1 };
+    this.view = { w: WORLD_W, h: WORLD_H, dpr: 1, scale: 1, offsetX: 0, offsetY: 0 };
 
     this._initAtmosphere();
     this._buildLobbyScene();
+    this.resize();
+  }
+
+  resize() {
+    const rect = this.canvas.getBoundingClientRect();
+    const w = rect.width > 1 ? rect.width : WORLD_W;
+    const h = rect.height > 1 ? rect.height : WORLD_H;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pw = Math.max(1, Math.round(w * dpr));
+    const ph = Math.max(1, Math.round(h * dpr));
+    if (this.canvas.width !== pw || this.canvas.height !== ph) {
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+    }
+    const scale = Math.min(w / WORLD_W, h / WORLD_H);
+    this.view = {
+      w,
+      h,
+      dpr,
+      scale,
+      offsetX: (w - WORLD_W * scale) * 0.5,
+      offsetY: (h - WORLD_H * scale) * 0.5,
+    };
+  }
+
+  clientToWorld(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    const w = rect.width > 1 ? rect.width : WORLD_W;
+    const h = rect.height > 1 ? rect.height : WORLD_H;
+    const scale = Math.min(w / WORLD_W, h / WORLD_H);
+    const offsetX = (w - WORLD_W * scale) * 0.5;
+    const offsetY = (h - WORLD_H * scale) * 0.5;
+    return {
+      x: (clientX - rect.left - offsetX) / scale,
+      y: (clientY - rect.top - offsetY) / scale,
+    };
+  }
+
+  _syncViewport() {
+    const cw = this.canvas.clientWidth;
+    const ch = this.canvas.clientHeight;
+    if (cw > 1 && ch > 1 && (Math.abs(cw - this.view.w) > 0.5 || Math.abs(ch - this.view.h) > 0.5)) {
+      this.resize();
+    }
   }
 
   _initAtmosphere() {
     const r = seededRand(1337);
     this.dust = Array.from({ length: 48 }, () => ({
-      x: r() * WORLD_W,
-      y: r() * WORLD_H,
+      nx: r(),
+      ny: r(),
       r: 0.9 + r() * 2.1,
-      vx: -4 + r() * 8,
-      vy: -5 - r() * 8,
+      nvx: (-4 + r() * 8) / WORLD_W,
+      nvy: (-5 - r() * 8) / WORLD_H,
       a: 0.1 + r() * 0.25,
       phase: r() * Math.PI * 2,
     }));
 
-    // 3 parallax distant floating stone pillar silhouette layers
+    // 3 parallax distant floating stone pillar silhouette layers extended past viewport edges
     this.pillarLayers = [
-      { speed: 0.04, color: '#141a23', items: this._makePillars(7, 101, 58, 120, 170, 390) },
-      { speed: 0.09, color: '#10151c', items: this._makePillars(6, 209, 82, 160, 220, 440) },
-      { speed: 0.16, color: '#0c1016', items: this._makePillars(5, 317, 110, 210, 290, 500) },
+      { speed: 0.04, color: '#141a23', items: this._makePillars(11, 101, 58, 120, 170, 390) },
+      { speed: 0.09, color: '#10151c', items: this._makePillars(9, 209, 82, 160, 220, 440) },
+      { speed: 0.16, color: '#0c1016', items: this._makePillars(8, 317, 110, 210, 290, 500) },
     ];
 
     this.platformCache = new Map();
@@ -226,11 +271,13 @@ export class GameRenderer {
   _makePillars(count, seed, minW, maxW, minY, maxY) {
     const r = seededRand(seed);
     const items = [];
+    const startX = -WORLD_W * 0.65;
+    const spanX = WORLD_W * 2.3;
     for (let i = 0; i < count; i++) {
       const w = minW + r() * (maxW - minW);
-      const x = (i / count) * (WORLD_W + 220) - 110 + (r() - 0.5) * 90;
+      const x = startX + (i / count) * spanX + (r() - 0.5) * 90;
       const y = minY + r() * (maxY - minY);
-      const h = WORLD_H - y + 120;
+      const h = WORLD_H - y + 640;
       items.push({ x, y, w, h, topSlope: (r() - 0.5) * 26, notch: 0.25 + r() * 0.5 });
     }
     return items;
@@ -852,13 +899,13 @@ export class GameRenderer {
     this.shake = Math.max(0, this.shake - safeDt * 30);
     this.hitFlash = Math.max(0, this.hitFlash - safeDt * 1.8);
 
-    // Drift dust motes
+    // Drift dust motes in normalized viewport space
     for (const m of this.dust) {
-      m.x += m.vx * safeDt;
-      m.y += m.vy * safeDt;
-      if (m.y < -10) { m.y = WORLD_H + 10; m.x = Math.random() * WORLD_W; }
-      if (m.x < -10) m.x = WORLD_W + 10;
-      if (m.x > WORLD_W + 10) m.x = -10;
+      m.nx += m.nvx * safeDt;
+      m.ny += m.nvy * safeDt;
+      if (m.ny < -0.02) { m.ny = 1.02; m.nx = Math.random(); }
+      if (m.nx < -0.02) m.nx = 1.02;
+      if (m.nx > 1.02) m.nx = -0.02;
     }
 
     // Update trails from active arrows
@@ -1047,7 +1094,10 @@ export class GameRenderer {
   }
 
   render(state, dragInfo = null, localPlayerId = 0) {
+    this._syncViewport();
+    const { w: viewW, h: viewH, dpr, scale, offsetX, offsetY } = this.view;
     const ctx = this.ctx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
 
     // Update dynamic camera: subtle pull toward drag vector + slow-mo zoom
@@ -1074,8 +1124,13 @@ export class GameRenderer {
     const shakeX = this.settings.shake && this.shake > 0.2 ? (Math.random() - 0.5) * this.shake : 0;
     const shakeY = this.settings.shake && this.shake > 0.2 ? (Math.random() - 0.5) * this.shake : 0;
 
-    // Sky & background layers
+    // Sky & background layers across full viewport
     this._drawSkyAndAtmosphere(ctx, (this.cam.x - WORLD_W * 0.5) * 0.5);
+
+    // Map fixed logical world with contain scaling (no distortion, no platform clipping)
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
 
     // Apply camera transform
     ctx.save();
@@ -1162,36 +1217,44 @@ export class GameRenderer {
     this._drawTexts(ctx);
 
     ctx.restore(); // end camera
+    ctx.restore(); // end world contain transform
 
-    // Foreground abyss mist & radial vignette
+    // Foreground abyss mist & radial vignette across full viewport
     this._drawAbyssMist(ctx);
     this._drawVignette(ctx);
 
     if (this.hitFlash > 0.01) {
       ctx.fillStyle = `rgba(255, 255, 255, ${this.hitFlash * 0.18})`;
-      ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+      ctx.fillRect(0, 0, viewW, viewH);
     }
 
     ctx.restore();
   }
 
   renderLobbyBackdrop(dt) {
+    this._syncViewport();
+    const { dpr, scale, offsetX, offsetY } = this.view;
     const safeDt = Math.min(dt || 0.016, 0.05);
     this.time += safeDt;
     for (const m of this.dust) {
-      m.x += m.vx * safeDt;
-      m.y += m.vy * safeDt;
-      if (m.y < -10) { m.y = WORLD_H + 10; m.x = Math.random() * WORLD_W; }
-      if (m.x < -10) m.x = WORLD_W + 10;
-      if (m.x > WORLD_W + 10) m.x = -10;
+      m.nx += m.nvx * safeDt;
+      m.ny += m.nvy * safeDt;
+      if (m.ny < -0.02) { m.ny = 1.02; m.nx = Math.random(); }
+      if (m.nx < -0.02) m.nx = 1.02;
+      if (m.nx > 1.02) m.nx = -0.02;
     }
 
     const ctx = this.ctx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
     this._drawSkyAndAtmosphere(ctx, Math.sin(this.time * 0.2) * 18);
 
-    // Showcase twin floating stone pillars over abyss
+    // Showcase twin floating stone pillars over abyss in contain world space
     const arena = ARENAS[0];
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
+
     ctx.save();
     const bob = Math.sin(this.time * 0.7) * 5;
     ctx.translate(0, bob);
@@ -1224,6 +1287,7 @@ export class GameRenderer {
       this._drawArrow(ctx, a.x, a.y, ang, a.type, { alpha: 0.5, isFlying: true });
       ctx.restore();
     }
+    ctx.restore(); // end world contain transform
 
     this._drawAbyssMist(ctx);
     this._drawVignette(ctx);
@@ -1257,21 +1321,25 @@ export class GameRenderer {
   }
 
   _drawSkyAndAtmosphere(ctx, parallaxX) {
-    const grad = ctx.createLinearGradient(0, 0, 0, WORLD_H);
+    const { w: viewW, h: viewH, scale, offsetX, offsetY } = this.view;
+    const grad = ctx.createLinearGradient(0, 0, 0, viewH);
     grad.addColorStop(0, '#1e242c');
     grad.addColorStop(0.56, '#12171e');
     grad.addColorStop(1, '#0b0e13');
     ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+    ctx.fillRect(0, 0, viewW, viewH);
 
     // Ultra-soft cold sky zenith wash
-    const glow = ctx.createRadialGradient(WORLD_W * 0.5, 110, 40, WORLD_W * 0.5, 180, 560);
+    const glow = ctx.createRadialGradient(viewW * 0.5, viewH * 0.15, 24, viewW * 0.5, viewH * 0.25, Math.max(viewW, viewH) * 0.5);
     glow.addColorStop(0, 'rgba(148, 163, 184, 0.09)');
     glow.addColorStop(1, 'rgba(15, 23, 42, 0)');
     ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+    ctx.fillRect(0, 0, viewW, viewH);
 
-    // 3 ultra-low-contrast distant floating stone pillar silhouette layers
+    // 3 ultra-low-contrast distant floating stone pillar silhouette layers in world scale
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(scale, scale);
     for (const layer of this.pillarLayers) {
       ctx.fillStyle = layer.color;
       const ox = -parallaxX * layer.speed;
@@ -1286,35 +1354,40 @@ export class GameRenderer {
         ctx.fill();
       }
     }
+    ctx.restore();
 
-    // Subtle drifting dust motes
+    // Subtle drifting dust motes across entire viewport
     for (const m of this.dust) {
       const pulse = 0.7 + Math.sin(this.time * 1.8 + m.phase) * 0.3;
       ctx.fillStyle = `rgba(203, 213, 225, ${m.a * pulse})`;
       ctx.beginPath();
-      ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+      ctx.arc(m.nx * viewW, m.ny * viewH, m.r, 0, Math.PI * 2);
       ctx.fill();
     }
   }
 
   _drawAbyssMist(ctx) {
-    const mist = ctx.createLinearGradient(0, WORLD_H - 185, 0, WORLD_H);
+    const { w: viewW, h: viewH } = this.view;
+    const mistH = Math.max(120, viewH * 0.26);
+    const mist = ctx.createLinearGradient(0, viewH - mistH, 0, viewH);
     mist.addColorStop(0, 'rgba(11, 14, 19, 0)');
     mist.addColorStop(0.55, 'rgba(20, 27, 36, 0.28)');
     mist.addColorStop(1, 'rgba(7, 10, 14, 0.62)');
     ctx.fillStyle = mist;
-    ctx.fillRect(0, WORLD_H - 185, WORLD_W, 185);
+    ctx.fillRect(0, viewH - mistH, viewW, mistH);
   }
 
   _drawVignette(ctx) {
+    const { w: viewW, h: viewH } = this.view;
+    const maxDim = Math.max(viewW, viewH);
     const vig = ctx.createRadialGradient(
-      WORLD_W * 0.5, WORLD_H * 0.48, WORLD_W * 0.32,
-      WORLD_W * 0.5, WORLD_H * 0.5, WORLD_W * 0.66
+      viewW * 0.5, viewH * 0.48, Math.min(viewW, viewH) * 0.36,
+      viewW * 0.5, viewH * 0.5, maxDim * 0.68
     );
     vig.addColorStop(0, 'rgba(0,0,0,0)');
     vig.addColorStop(1, 'rgba(4,7,11,0.52)');
     ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+    ctx.fillRect(0, 0, viewW, viewH);
   }
 
   _drawPlatforms(ctx, arena) {
