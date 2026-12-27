@@ -3,6 +3,22 @@
 const PEER_PREFIX = 'tb-ragdoll-archer-';
 const MAX_HOST_ATTEMPTS = 5;
 const JOIN_TIMEOUT_MS = 10000;
+const PEER_OPTIONS = {
+  debug: 0,
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      {
+        urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+        username: 'peerjs',
+        credential: 'peerjsp',
+      },
+      { urls: 'stun:stun.miwifi.com:3478' },
+      { urls: 'stun:stun.qq.com:3478' },
+    ],
+    sdpSemantics: 'unified-plan',
+  },
+};
 
 function randomRoomCode() {
   return String(Math.floor(1000 + Math.random() * 9000));
@@ -23,7 +39,7 @@ export class NetworkManager {
 
   _requirePeer() {
     if (!window.Peer) {
-      throw new Error('PeerJS CDN 未加载，请检查网络。');
+      throw new Error('PeerJS 库未加载，请刷新页面重试。');
     }
   }
 
@@ -43,7 +59,7 @@ export class NetworkManager {
         }
         attempts += 1;
         const code = randomRoomCode();
-        const peer = new window.Peer(PEER_PREFIX + code, { debug: 0 });
+        const peer = new window.Peer(PEER_PREFIX + code, PEER_OPTIONS);
         this.peer = peer;
         let settled = false;
 
@@ -102,7 +118,7 @@ export class NetworkManager {
     this.roomCode = code;
 
     return new Promise((resolve, reject) => {
-      const peer = new window.Peer({ debug: 0 });
+      const peer = new window.Peer(PEER_OPTIONS);
       this.peer = peer;
       let settled = false;
 
