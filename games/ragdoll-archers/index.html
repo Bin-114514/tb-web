@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ragdoll Archers · 物理射箭对决</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/matter-js@0.20.0/build/matter.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+  <script type="module" src="./main.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <div class="stage" id="stage">
+      <canvas id="gameCanvas" width="1280" height="720"></canvas>
+
+      <!-- Top Bar (BO5 / Solo Meta + Pause Button) -->
+      <div class="top-bar hidden" id="topCenterBar">
+        <div class="bo5-pill" id="bo5Pill">
+          <div class="win-dots p1" id="p1Dots" aria-label="P1 回合胜点">
+            <span class="dot"></span>
+            <span class="dot"></span>
+            <span class="dot"></span>
+          </div>
+          <span class="arena-label" id="arenaLabel">双柱悬台</span>
+          <div class="win-dots p2" id="p2Dots" aria-label="P2 回合胜点">
+            <span class="dot"></span>
+            <span class="dot"></span>
+            <span class="dot"></span>
+          </div>
+        </div>
+        <div class="solo-pill hidden" id="soloMeta">WAVE 1 · 击杀 0</div>
+      </div>
+
+      <button type="button" class="pause-btn hidden" id="btnPause" title="暂停与设置 (ESC)" aria-label="暂停与设置">⚙</button>
+
+      <!-- Bottom HUD -->
+      <footer class="hud hidden" id="hud">
+        <!-- P1 Bottom Left -->
+        <div class="player-hud p1" id="p1HudPanel">
+          <div class="hud-bars">
+            <div class="meter-row">
+              <div class="meter-track hp-track">
+                <div class="meter-fill hp-fill" id="p1HpBar" style="width:100%"></div>
+              </div>
+              <span class="meter-val" id="p1HpText">100</span>
+            </div>
+            <div class="meter-row">
+              <div class="meter-track st-track" id="p1StTrack">
+                <div class="meter-fill st-fill" id="p1StBar" style="width:100%"></div>
+              </div>
+              <span class="meter-val" id="p1StText">100</span>
+            </div>
+          </div>
+          <div class="hud-subrow">
+            <button type="button" class="jump-btn p1" id="btnJumpP1">JUMP <kbd>W/Space</kbd></button>
+            <span class="mini-key-hint"><kbd>S</kbd> 下蹲 · <kbd>A/D</kbd> 切箭</span>
+            <div class="status-pills" id="p1Status"></div>
+          </div>
+          <div class="hud-equip-row">
+            <div class="equip-strip" id="p1EquipStrip" aria-label="P1 装备状态"></div>
+            <span class="gold-badge" id="p1GoldText">20G</span>
+          </div>
+        </div>
+
+        <!-- Center 6-Slot Arrow Dock -->
+        <div class="arrow-dock" id="arrowDock" aria-label="箭矢快捷栏"></div>
+
+        <!-- P2 Bottom Right -->
+        <div class="player-hud p2" id="p2HudPanel">
+          <div class="hud-bars">
+            <div class="meter-row">
+              <span class="meter-val" id="p2HpText">100</span>
+              <div class="meter-track hp-track">
+                <div class="meter-fill hp-fill mirror" id="p2HpBar" style="width:100%"></div>
+              </div>
+            </div>
+            <div class="meter-row">
+              <span class="meter-val" id="p2StText">100</span>
+              <div class="meter-track st-track" id="p2StTrack">
+                <div class="meter-fill st-fill mirror" id="p2StBar" style="width:100%"></div>
+              </div>
+            </div>
+          </div>
+          <div class="hud-subrow right">
+            <div class="status-pills right" id="p2Status"></div>
+            <button type="button" class="jump-btn p2" id="btnJumpP2">JUMP</button>
+          </div>
+          <div class="hud-equip-row right">
+            <span class="gold-badge" id="p2GoldText">45G</span>
+            <div class="equip-strip" id="p2EquipStrip" aria-label="P2 装备状态"></div>
+          </div>
+        </div>
+      </footer>
+
+      <!-- Inter-Round / Wave Floating Banner -->
+      <div class="round-banner hidden" id="roundBanner">
+        <div class="round-banner-title" id="roundBannerTitle">ROUND 2</div>
+        <div class="round-banner-sub" id="roundBannerSub">双柱悬台</div>
+      </div>
+
+      <!-- Lobby Overlay -->
+      <section class="overlay" id="lobbyOverlay">
+        <a class="back-home" href="../../index.html">← 返回首页</a>
+
+        <div class="lobby-card">
+          <div class="lobby-head">
+            <div class="lobby-eyebrow">Minimalist Physics Archery</div>
+            <h1 class="lobby-title">Ragdoll Archers</h1>
+          </div>
+
+          <!-- Interactive 12 -> 6 Arrow Loadout Picker -->
+          <div class="loadout-section">
+            <div class="loadout-bar">
+              <span class="section-label">出战箭囊 · 点击槽位后在下方替换 (6 / 12)</span>
+              <label class="toggle-inline" for="randomModeToggle">
+                <input type="checkbox" id="randomModeToggle" />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <span class="toggle-label">全随机盲盒模式</span>
+              </label>
+            </div>
+            <div class="loadout-slots" id="loadoutSlots" aria-label="当前携带的 6 支箭矢"></div>
+            <div class="arrow-pool" id="arrowPool" aria-label="全部 12 种箭矢"></div>
+          </div>
+
+          <div class="mode-buttons">
+            <button type="button" class="btn primary" id="btnSolo">
+              单人无尽 <span class="btn-sub">AI &amp; Boss</span>
+            </button>
+            <button type="button" class="btn secondary" id="btnOpenOnline">
+              在线 PvP <span class="btn-sub">BO5 房间码</span>
+            </button>
+          </div>
+          <div class="controls-strip">W/Space 跳跃 · S 下蹲 · A/D 切箭 · 鼠标反向拖拽射箭</div>
+        </div>
+
+        <footer class="tribute">
+          灵感致敬 Ericetto 的《Ragdoll Archers》· 纯前端物理复刻练习（非商业用途）·
+          <a href="https://www.crazygames.com/game/ragdoll-archers" target="_blank" rel="noopener noreferrer">CrazyGames 原版页面</a>
+        </footer>
+      </section>
+
+      <!-- Online Room Modal -->
+      <section class="overlay modal-bg hidden" id="roomModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2>在线 PvP · 4 位房间码</h2>
+            <button type="button" class="close-btn" id="btnCloseRoom" aria-label="关闭弹窗">×</button>
+          </div>
+
+          <div class="room-grid">
+            <div class="room-box">
+              <h3>创建房间（P1 房主）</h3>
+              <p class="room-hint">BO5 浮空石台轮换，先赢 3 局者胜。</p>
+              <div class="code-display" id="hostRoomCode">----</div>
+              <div class="room-btn-row">
+                <button type="button" class="btn primary small" id="btnCreateRoom">生成房间码</button>
+                <button type="button" class="btn ghost small" id="btnCopyCode" disabled>复制房间码</button>
+              </div>
+              <div class="room-status" id="hostStatus">点击“生成房间码”等待好友加入。</div>
+            </div>
+
+            <div class="room-box">
+              <h3>加入房间（P2 客机）</h3>
+              <p class="room-hint">输入好友创建的 4 位数字房间码。</p>
+              <input
+                type="text"
+                inputmode="numeric"
+                maxlength="4"
+                id="joinCodeInput"
+                class="code-input"
+                placeholder="0000"
+                autocomplete="off"
+              />
+              <button type="button" class="btn secondary small full" id="btnJoinRoom">加入房间</button>
+              <div class="room-status" id="joinStatus"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Pause / Settings Modal -->
+      <section class="overlay modal-bg hidden" id="pauseModal">
+        <div class="modal-card pause-card">
+          <div class="modal-header">
+            <h2>暂停与设置</h2>
+          </div>
+
+          <div class="setting-list">
+            <label class="setting-item" for="optSound">
+              <span>音效 (Sound)</span>
+              <span class="toggle-inline">
+                <input type="checkbox" id="optSound" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </span>
+            </label>
+            <label class="setting-item" for="optShake">
+              <span>屏幕震动 (Screen Shake)</span>
+              <span class="toggle-inline">
+                <input type="checkbox" id="optShake" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </span>
+            </label>
+            <label class="setting-item" for="optBlood">
+              <span>血渍特效 (Blood)</span>
+              <span class="toggle-inline">
+                <input type="checkbox" id="optBlood" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </span>
+            </label>
+          </div>
+
+          <div class="mode-buttons">
+            <button type="button" class="btn primary" id="btnResume">继续游戏</button>
+            <button type="button" class="btn ghost" id="btnPauseLobby">返回大厅</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- In-Match Equipment Shop Modal -->
+      <section class="overlay modal-bg hidden" id="shopModal">
+        <div class="modal-card shop-card">
+          <div class="shop-header">
+            <div>
+              <h2 id="shopTitle">战前补给商店</h2>
+              <div class="shop-sub" id="shopSubtitle">第 1 回合 · 选择本局装备</div>
+            </div>
+            <div class="shop-meta">
+              <span class="shop-score" id="shopScore">0 : 0</span>
+              <span class="shop-timer hidden" id="shopTimer">10s</span>
+              <span class="shop-gold" id="shopGold">45G</span>
+              <span class="shop-opp hidden" id="shopOppStatus">对手 45G</span>
+            </div>
+          </div>
+
+          <div class="shop-income hidden" id="shopIncomeBanner"></div>
+
+          <div class="shop-grid" id="shopGrid"></div>
+
+          <div class="shop-footer">
+            <span class="shop-hint" id="shopHint">存活保留未碎装备 · 胸甲受损可 30G 半价修复</span>
+            <button type="button" class="btn primary" id="btnShopReady">准备就绪 (Ready)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Victory / Summary Modal -->
+      <section class="overlay modal-bg hidden" id="victoryModal">
+        <div class="modal-card victory-card">
+          <div class="victory-tag" id="victoryReason">对局结束</div>
+          <h2 id="victoryTitle">P1 获胜!</h2>
+          <p class="victory-score" id="victoryScore">3 : 0</p>
+          <p class="rematch-status" id="rematchStatus"></p>
+          <div class="mode-buttons">
+            <button type="button" class="btn primary" id="btnRematch">再来一局</button>
+            <button type="button" class="btn ghost" id="btnVictoryLobby">返回大厅</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</body>
+</html>

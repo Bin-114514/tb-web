@@ -1,0 +1,2238 @@
+// Main game controller: settings, 12->6 loadout picker, BO5 PvP & Solo Endless flows,
+// real-time reverse-drag input streaming, audio/VFX wiring, and invariant self-check.
+
+import {
+  WORLD_W,
+  WORLD_H,
+  DT_MS,
+  BO5_WINS,
+  ARROW_ORDER,
+  DEFAULT_LOADOUT,
+  ARROWS,
+  ARENAS,
+  arrowSpeedFromPower,
+  bodyToWorldOffset,
+} from './arrows.js';
+import {
+  CHESTPLATE_MAX_DURABILITY,
+  CHESTPLATE_REPAIR_COST,
+  SHOP_PVP_DURATION,
+  EQUIPMENT_ORDER,
+  EQUIPMENT,
+  createEmptyEquip,
+  cloneEquip,
+  createEconomyState,
+  canBuyEquip,
+  canRepairChestplate,
+  buyEquip,
+  repairChestplate,
+  settleRoundEconomy,
+  drawEquipIconSVG,
+} from './equipment.js';
+import { SoundFX } from './audio.js';
+import { PhysicsWorld } from './physics.js';
+import { GameRenderer } from './renderer.js';
+import { NetworkManager } from './network.js';
+
+const OPTS_KEY = 'ragdoll_archers_v2_opts';
+const LOADOUT_KEY = 'ragdoll_archers_v2_loadout';
+const MIN_DRAG_PX = 8;
+const MAX_DRAG_PX = 185;
+const INPUT_SEND_INTERVAL_MS = 33;
+const SNAP_BROADCAST_INTERVAL_MS = 33;
+const INTERP_WINDOW_MS = 36;
+const PVP_ROUND_DELAY_MS = 1800;
+const SOLO_WAVE_DELAY_MS = 1200;
+
+const $ = (id) => document.getElementById(id);
+
+const ui = {
+  canvas: $('gameCanvas'),
+  hud: $('hud'),
+  topCenterBar: $('topCenterBar'),
+  p1Dots: $('p1Dots'),
+  p2Dots: $('p2Dots'),
+  arenaLabel: $('arenaLabel'),
+  soloMeta: $('soloMeta'),
+  btnPause: $('btnPause'),
+  p1HpBar: $('p1HpBar'),
+  p1HpText: $('p1HpText'),
+  p1StBar: $('p1StBar'),
+  p1StText: $('p1StText'),
+  p1Status: $('p1Status'),
+  p1EquipStrip: $('p1EquipStrip'),
+  p1GoldText: $('p1GoldText'),
+  btnJumpP1: $('btnJumpP1'),
+  p2HpBar: $('p2HpBar'),
+  p2HpText: $('p2HpText'),
+  p2StBar: $('p2StBar'),
+  p2StText: $('p2StText'),
+  p2Status: $('p2Status'),
+  p2EquipStrip: $('p2EquipStrip'),
+  p2GoldText: $('p2GoldText'),
+  btnJumpP2: $('btnJumpP2'),
+  arrowDock: $('arrowDock'),
+  lobbyOverlay: $('lobbyOverlay'),
+  loadoutSlots: $('loadoutSlots'),
+  arrowPool: $('arrowPool'),
+  randomModeToggle: $('randomModeToggle'),
+  btnSolo: $('btnSolo'),
+  btnOpenOnline: $('btnOpenOnline'),
+  roomModal: $('roomModal'),
+  btnCloseRoom: $('btnCloseRoom'),
+  hostRoomCode: $('hostRoomCode'),
+  btnCreateRoom: $('btnCreateRoom'),
+  btnCopyCode: $('btnCopyCode'),
+  hostStatus: $('hostStatus'),
+  joinCodeInput: $('joinCodeInput'),
+  btnJoinRoom: $('btnJoinRoom'),
+  joinStatus: $('joinStatus'),
+  pauseModal: $('pauseModal'),
+  optSound: $('optSound'),
+  optShake: $('optShake'),
+  optBlood: $('optBlood'),
+  btnResume: $('btnResume'),
+  btnPauseLobby: $('btnPauseLobby'),
+  roundBanner: $('roundBanner'),
+  roundBannerTitle: $('roundBannerTitle'),
+  roundBannerSub: $('roundBannerSub'),
+  shopModal: $('shopModal'),
+  shopTitle: $('shopTitle'),
+  shopSubtitle: $('shopSubtitle'),
+  shopScore: $('shopScore'),
+  shopTimer: $('shopTimer'),
+  shopGold: $('shopGold'),
+  shopOppStatus: $('shopOppStatus'),
+  shopIncomeBanner: $('shopIncomeBanner'),
+  shopGrid: $('shopGrid'),
+  shopHint: $('shopHint'),
+  btnShopReady: $('btnShopReady'),
+  victoryModal: $('victoryModal'),
+  victoryReason: $('victoryReason'),
+  victoryTitle: $('victoryTitle'),
+  victoryScore: $('victoryScore'),
+  rematchStatus: $('rematchStatus'),
+  btnRematch: $('btnRematch'),
+  btnVictoryLobby: $('btnVictoryLobby'),
+};
+
+const sfx = new SoundFX();
+const renderer = new GameRenderer(ui.canvas);
+const net = new NetworkManager();
+
+// --- Persisted Settings & Loadout ---
+
+function loadSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(OPTS_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      return {
+        sound: raw.sound !== false,
+        shake: raw.shake !== false,
+        blood: raw.blood !== false,
+      };
+    }
+  } catch {}
+  return { sound: true, shake: true, blood: true };
+}
+
+function saveSettings() {
+  try {
+    localStorage.setItem(OPTS_KEY, JSON.stringify(settings));
+  } catch {}
+}
+
+function normalizeLoadout(arr) {
+  const out = [];
+  for (let i = 0; i < 6; i++) {
+    const id = Array.isArray(arr) ? arr[i] : null;
+    if (typeof id === 'string' && ARROWS[id]) {
+      out.push(id);
+    } else {
+      out.push(DEFAULT_LOADOUT[i] || 'default');
+    }
+  }
+  return out;
+}
+
+function loadLoadoutPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LOADOUT_KEY) || 'null');
+    if (raw && typeof raw === 'object') {
+      return {
+        slots: normalizeLoadout(raw.slots),
+        randomMode: Boolean(raw.randomMode),
+      };
+    }
+  } catch {}
+  return { slots: [...DEFAULT_LOADOUT], randomMode: false };
+}
+
+function saveLoadoutPrefs() {
+  try {
+    localStorage.setItem(LOADOUT_KEY, JSON.stringify({
+      slots: loadoutSlots,
+      randomMode,
+    }));
+  } catch {}
+}
+
+const settings = loadSettings();
+const initialPrefs = loadLoadoutPrefs();
+let loadoutSlots = initialPrefs.slots;
+let p2Loadout = [...DEFAULT_LOADOUT];
+let randomMode = initialPrefs.randomMode;
+let p2RandomMode = false;
+let pendingClientHello = null;
+let activeEditSlot = 0;
+let activeSlot = 0;
+
+function applySettings() {
+  sfx.setEnabled(settings.sound);
+  renderer.setSettings({ blood: settings.blood, shake: settings.shake });
+  if (ui.optSound) ui.optSound.checked = settings.sound;
+  if (ui.optShake) ui.optShake.checked = settings.shake;
+  if (ui.optBlood) ui.optBlood.checked = settings.blood;
+}
+
+// --- Inline SVG Icons & Stat Meters ---
+
+function arrowIconSVG(id) {
+  const info = ARROWS[id] || ARROWS.default;
+  const c = info.color;
+  const a = info.accent;
+
+  switch (id) {
+    case 'poison':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="25" y2="11" stroke="#334155" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M29 7L20 11L25 16L29 7Z" fill="${c}" stroke="${a}" stroke-width="1.1" stroke-linejoin="round"/>
+        <path d="M5 24L11 25L9 27L12 31L6 30Z" fill="${c}"/>
+        <circle cx="23" cy="19" r="2" fill="${c}"/>
+        <circle cx="27" cy="16" r="1.4" fill="${a}"/>
+      </svg>`;
+    case 'electro':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="24" y2="12" stroke="#475569" stroke-width="2.4" stroke-linecap="round"/>
+        <path d="M29 7L21 10L24 13L18 19L22 18L26 15L29 7Z" fill="${c}" stroke="${a}" stroke-width="1"/>
+        <path d="M13 17L16 14L15 18L19 15" stroke="${c}" stroke-width="1.6" stroke-linecap="round"/>
+        <path d="M5 24L11 25L12 31L6 30Z" fill="${c}"/>
+      </svg>`;
+    case 'balloon':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <path d="M17 20C15 24 11 26 7 29" stroke="#cbd5e1" stroke-width="1.4" stroke-linecap="round"/>
+        <ellipse cx="22" cy="12" rx="7.5" ry="9" fill="${c}" stroke="${a}" stroke-width="1.4"/>
+        <path d="M20 20.5L22 23L24 20.5Z" fill="${c}"/>
+        <path d="M19 8.5C17.5 10 17.5 12 18.2 13.5" stroke="#fff" stroke-width="1.6" stroke-linecap="round" opacity="0.7"/>
+        <path d="M7 29L13 24L11 28Z" fill="${a}"/>
+      </svg>`;
+    case 'axe':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="26" y2="10" stroke="#78350f" stroke-width="3" stroke-linecap="round"/>
+        <path d="M16 10C21 5 27 6 30 9L24 15L16 10Z" fill="${c}" stroke="${a}" stroke-width="1.2"/>
+        <path d="M26 20C31 15 30 9 27 6L21 12L26 20Z" fill="${c}" stroke="${a}" stroke-width="1.2"/>
+        <path d="M5 25L10 26L11 31L6 30Z" fill="#94a3b8"/>
+      </svg>`;
+    case 'chainsaw':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect x="6" y="20" width="12" height="9" rx="2.5" transform="rotate(-45 12 24)" fill="${c}" stroke="${a}" stroke-width="1.2"/>
+        <path d="M15 19L27 7C29 5 32 8 30 10L18 22Z" fill="#94a3b8" stroke="#e2e8f0" stroke-width="1.2"/>
+        <path d="M19 14L20 11M23 10L24 7M26 14L29 13M22 18L25 17" stroke="${a}" stroke-width="1.4" stroke-linecap="round"/>
+        <circle cx="11" cy="24" r="1.7" fill="#1e293b"/>
+      </svg>`;
+    case 'tnt':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="18" y2="18" stroke="#475569" stroke-width="2.6" stroke-linecap="round"/>
+        <rect x="13" y="10" width="12" height="14" rx="2" transform="rotate(-45 19 17)" fill="${c}" stroke="#7f1d1d" stroke-width="1.2"/>
+        <line x1="15" y1="15" x2="21" y2="21" stroke="${a}" stroke-width="2.4"/>
+        <circle cx="27" cy="9" r="3" fill="${a}"/>
+        <path d="M27 5V3M31 9H33M30 6L31.5 4.5" stroke="#ef4444" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>`;
+    case 'mace':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="19" y2="17" stroke="#475569" stroke-width="2.6" stroke-linecap="round"/>
+        <circle cx="23" cy="13" r="6.5" fill="${c}" stroke="${a}" stroke-width="1.2"/>
+        <path d="M23 3V6.5M23 19.5V23M13 13H16.5M29.5 13H33M16 6L18.5 8.5M27.5 17.5L30 20M30 6L27.5 8.5M18.5 17.5L16 20" stroke="${a}" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>`;
+    case 'vampire':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="24" y2="12" stroke="#4c0519" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M29 7L20 11L25 16L29 7Z" fill="${c}" stroke="${a}" stroke-width="1.1"/>
+        <path d="M12 24C8 21 5 22 4 25C7 25 9 27 10 29L12 24Z" fill="${c}"/>
+        <path d="M13 25C16 29 15 32 12 33C12 30 10 28 8 27L13 25Z" fill="${c}"/>
+        <circle cx="24" cy="12" r="1.4" fill="#fff" opacity="0.8"/>
+      </svg>`;
+    case 'magnet':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="18" y2="18" stroke="#475569" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M20 7L14 13C11.5 15.5 11.5 19.5 14 22C16.5 24.5 20.5 24.5 23 22L29 16" stroke="${c}" stroke-width="4.5" stroke-linecap="round"/>
+        <path d="M20 7L17.5 9.5" stroke="${a}" stroke-width="4.6" stroke-linecap="round"/>
+        <path d="M29 16L26.5 18.5" stroke="#e2e8f0" stroke-width="4.6" stroke-linecap="round"/>
+      </svg>`;
+    case 'shot':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="8" y1="28" x2="24" y2="12" stroke="${c}" stroke-width="2.2" stroke-linecap="round"/>
+        <line x1="6" y1="22" x2="20" y2="8" stroke="${a}" stroke-width="1.8" stroke-linecap="round"/>
+        <line x1="14" y1="30" x2="28" y2="16" stroke="${a}" stroke-width="1.8" stroke-linecap="round"/>
+        <path d="M27 9L21 11L25 15L27 9Z" fill="${c}"/>
+        <path d="M22 6L17 8L20 11L22 6Z" fill="${a}"/>
+        <path d="M30 14L25 16L28 19L30 14Z" fill="${a}"/>
+      </svg>`;
+    case 'laser':
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="5" y1="31" x2="31" y2="5" stroke="${c}" stroke-width="2.2" stroke-linecap="round" opacity="0.5"/>
+        <line x1="9" y1="9" x2="27" y2="27" stroke="${c}" stroke-width="2.6" stroke-linecap="round"/>
+        <line x1="9" y1="9" x2="27" y2="27" stroke="${a}" stroke-width="1.1" stroke-linecap="round"/>
+        <circle cx="18" cy="18" r="4.5" fill="${c}" stroke="#fff" stroke-width="1.3"/>
+      </svg>`;
+    case 'default':
+    default:
+      return `<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <line x1="6" y1="30" x2="25" y2="11" stroke="#cbd5e1" stroke-width="2.5" stroke-linecap="round"/>
+        <path d="M29 7L20 11L25 16L29 7Z" fill="${c}" stroke="#64748b" stroke-width="1" stroke-linejoin="round"/>
+        <path d="M5 24L11 25L9 27L12 31L6 30Z" fill="${a}"/>
+      </svg>`;
+  }
+}
+
+function statDotsHTML(val) {
+  const n = Math.max(0, Math.min(5, Math.round(Number(val) || 0)));
+  let html = '';
+  for (let i = 1; i <= 5; i++) {
+    html += `<span class="stat-dot${i <= n ? ' on' : ''}"></span>`;
+  }
+  return html;
+}
+
+function arrowTooltipHTML(id) {
+  const info = ARROWS[id] || ARROWS.default;
+  const st = info.stats || { dmg: 1, stm: 1, wgt: 1 };
+  return `
+    <div class="arrow-tooltip">
+      <div class="tt-title" style="color:${info.color}">${info.zhName} <span class="tt-sub">${info.name}</span></div>
+      <div class="tt-desc">${info.desc || ''}</div>
+      <div class="tt-stats">
+        <div class="tt-row"><span>DMG</span><div class="stat-dots dmg">${statDotsHTML(st.dmg)}</div></div>
+        <div class="tt-row"><span>STM</span><div class="stat-dots stm">${statDotsHTML(st.stm)}</div></div>
+        <div class="tt-row"><span>WGT</span><div class="stat-dots wgt">${statDotsHTML(st.wgt)}</div></div>
+      </div>
+    </div>
+  `;
+}
+
+function syncRandomToggleUI() {
+  if (!ui.randomModeToggle) return;
+  if (ui.randomModeToggle.tagName === 'INPUT') {
+    ui.randomModeToggle.checked = randomMode;
+  } else {
+    ui.randomModeToggle.classList.toggle('active', randomMode);
+    ui.randomModeToggle.setAttribute('aria-pressed', String(randomMode));
+  }
+  if (ui.loadoutSlots) ui.loadoutSlots.classList.toggle('is-random', randomMode);
+  if (ui.arrowDock) ui.arrowDock.classList.toggle('is-random', randomMode);
+}
+
+function renderLoadoutSlots() {
+  if (!ui.loadoutSlots) return;
+  ui.loadoutSlots.innerHTML = loadoutSlots.map((id, idx) => {
+    const info = ARROWS[id] || ARROWS.default;
+    const isActive = idx === activeEditSlot;
+    return `
+      <button type="button" class="loadout-slot${isActive ? ' active' : ''}" data-slot="${idx}" style="--arrow-color:${info.color}" title="${info.zhName} · ${info.desc}">
+        <span class="slot-key">${idx + 1}</span>
+        <span class="slot-icon">${arrowIconSVG(id)}</span>
+        <span class="slot-name">${info.zhName}</span>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderArrowPool() {
+  if (!ui.arrowPool) return;
+  ui.arrowPool.innerHTML = ARROW_ORDER.map((id) => {
+    const info = ARROWS[id] || ARROWS.default;
+    const eqIdx = loadoutSlots.indexOf(id);
+    const equipped = eqIdx !== -1;
+    return `
+      <button type="button" class="pool-item${equipped ? ' equipped' : ''}" data-arrow="${id}" style="--arrow-color:${info.color}">
+        ${equipped ? `<span class="pool-badge">${eqIdx + 1}</span>` : ''}
+        <span class="pool-icon">${arrowIconSVG(id)}</span>
+        <span class="pool-name">${info.zhName}</span>
+        ${arrowTooltipHTML(id)}
+      </button>
+    `;
+  }).join('');
+}
+
+function renderArrowDock(overrideArrowId = null) {
+  if (!ui.arrowDock) return;
+  ui.arrowDock.innerHTML = loadoutSlots.map((id, idx) => {
+    const info = ARROWS[id] || ARROWS.default;
+    const isActive = idx === activeSlot;
+    const showRandom = randomMode && isActive && overrideArrowId && ARROWS[overrideArrowId];
+    const displayId = showRandom ? overrideArrowId : id;
+    const displayInfo = ARROWS[displayId] || info;
+    return `
+      <button type="button" class="dock-slot${isActive ? ' active' : ''}" data-dock-slot="${idx}" style="--arrow-color:${displayInfo.color}">
+        <span class="dock-key">${randomMode ? '?' : idx + 1}</span>
+        <span class="dock-icon">${arrowIconSVG(displayId)}</span>
+        <span class="dock-name">${displayInfo.short || displayInfo.zhName}</span>
+        ${arrowTooltipHTML(displayId)}
+      </button>
+    `;
+  }).join('');
+}
+
+function refreshLoadoutUI() {
+  syncRandomToggleUI();
+  renderLoadoutSlots();
+  renderArrowPool();
+  renderArrowDock();
+}
+
+// --- Match State ---
+
+let mode = 'lobby'; // 'lobby' | 'solo' | 'host' | 'client'
+let phase = 'combat'; // 'combat' | 'shop'
+let paused = false;
+let world = null;
+let econ = null;
+let shopCountdown = 0;
+let shopReady = [false, false];
+let shopStateClient = null;
+let roundSettledKey = '';
+let lastShopTickBroadcast = 0;
+let lastShopSecondShown = -1;
+const lastEquipStripKey = ['', ''];
+let renderState = null;
+let prevSnap = null;
+let currSnap = null;
+let snapTime = 0;
+let lastBroadcastMs = 0;
+let lastInputSendMs = 0;
+let lastSentAim = false;
+let lastSentCrouch = false;
+let lastSentSlot = 0;
+let victoryShown = false;
+let roundBannerKey = '';
+let roundTimer = null;
+let rematchVotes = [false, false];
+
+const keys = { crouch: false };
+const drag = {
+  active: false,
+  pointerId: null,
+  startX: 0,
+  startY: 0,
+  curX: 0,
+  curY: 0,
+  angle: 0,
+  power: 0,
+  playerId: 0,
+};
+
+function localPlayerId() {
+  return mode === 'client' ? 1 : 0;
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function lerpAngle(a, b, t) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+function cloneSnap(s) {
+  return JSON.parse(JSON.stringify(s));
+}
+
+function isModalOpen(el) {
+  return el && !el.classList.contains('hidden');
+}
+
+function clearRoundTimer() {
+  if (roundTimer) {
+    clearTimeout(roundTimer);
+    roundTimer = null;
+  }
+}
+
+function hideRoundBanner() {
+  if (ui.roundBanner) ui.roundBanner.classList.add('hidden');
+}
+
+function showRoundBanner(title, sub) {
+  if (!ui.roundBanner) return;
+  if (ui.roundBannerTitle) ui.roundBannerTitle.textContent = title;
+  if (ui.roundBannerSub) ui.roundBannerSub.textContent = sub;
+  ui.roundBanner.classList.remove('hidden');
+}
+
+function toCanvasCoords(e) {
+  const rect = ui.canvas.getBoundingClientRect();
+  return {
+    x: ((e.clientX - rect.left) / rect.width) * WORLD_W,
+    y: ((e.clientY - rect.top) / rect.height) * WORLD_H,
+  };
+}
+
+function sendClientInput(force = false) {
+  if (mode !== 'client') return;
+  const now = performance.now();
+  const stateChanged = drag.active !== lastSentAim || keys.crouch !== lastSentCrouch || activeSlot !== lastSentSlot;
+  if (!force && !stateChanged && now - lastInputSendMs < INPUT_SEND_INTERVAL_MS) return;
+  lastInputSendMs = now;
+  lastSentAim = drag.active;
+  lastSentCrouch = keys.crouch;
+  lastSentSlot = activeSlot;
+  net.sendInput({
+    crouch: keys.crouch,
+    aim: drag.active,
+    ang: Math.round(drag.angle * 1000) / 1000,
+    pwr: Math.round(drag.power * 1000) / 1000,
+    slot: activeSlot,
+  });
+}
+
+function selectSlot(idx, withFeedback = false) {
+  const next = ((idx % 6) + 6) % 6;
+  activeSlot = next;
+  renderArrowDock(renderState?.p?.[localPlayerId()]?.at);
+  if (withFeedback) {
+    sfx.unlock();
+    sfx.playSlotSwitch();
+    const btn = ui.arrowDock?.querySelector(`[data-dock-slot="${next}"]`);
+    if (btn) {
+      btn.classList.remove('pop');
+      void btn.offsetWidth;
+      btn.classList.add('pop');
+    }
+  }
+  if (mode === 'client') {
+    sendClientInput(true);
+  } else if (world && (mode === 'solo' || mode === 'host')) {
+    world.selectArrowSlot(0, activeSlot);
+  }
+}
+
+function triggerJump() {
+  if (mode === 'lobby' || phase === 'shop' || paused || !renderState || renderState.w !== -1) return;
+  if (isModalOpen(ui.victoryModal) || isModalOpen(ui.roomModal) || isModalOpen(ui.shopModal)) return;
+  sfx.unlock();
+  if (mode === 'client') {
+    net.send({ t: 'act', kind: 'jump' });
+  } else if (world) {
+    world.jump(0);
+  }
+}
+
+function cancelLocalDrag(notifyHost = false) {
+  if (!drag.active) return;
+  drag.active = false;
+  drag.pointerId = null;
+  drag.power = 0;
+  sfx.resetDraw();
+  if (notifyHost && mode === 'client') {
+    sendClientInput(true);
+  }
+}
+
+// --- Audio & VFX Event Mapping ---
+
+function handleEventsForAudioAndVFX(events) {
+  if (!events || events.length === 0) return;
+  renderer.applyEvents(events);
+  const me = localPlayerId();
+
+  for (const ev of events) {
+    const kind = ev.kind || ev.type || ev.at;
+    const pid = ev.p ?? ev.pid ?? ev.ownerId;
+    switch (ev.e) {
+      case 'shoot':
+        sfx.playShoot(kind || 'default');
+        break;
+      case 'weak_shoot':
+        sfx.playWeakRelease();
+        if (pid === me || pid === undefined) {
+          cancelLocalDrag(true);
+        }
+        break;
+      case 'hit':
+        sfx.playHit(Boolean(ev.crit || ev.isCrit || (ev.dmg && ev.dmg >= 25)));
+        break;
+      case 'headshot':
+        sfx.playHeadshot();
+        break;
+      case 'helmet_pop':
+        sfx.playHelmetKnock();
+        break;
+      case 'armor_hit':
+        sfx.playArmorHit();
+        break;
+      case 'armor_break':
+        sfx.playArmorBreak();
+        break;
+      case 'gold_gain':
+        sfx.playGoldCoin();
+        break;
+      case 'bow_block':
+        sfx.playBowBlock();
+        break;
+      case 'poison':
+        sfx.playPoison();
+        break;
+      case 'electro':
+        sfx.playElectro();
+        break;
+      case 'chainsaw_tick':
+        sfx.playChainsaw();
+        break;
+      case 'balloon_attach':
+        sfx.playBalloonInflate();
+        break;
+      case 'balloon_pop':
+        sfx.playBalloonPop();
+        break;
+      case 'tnt_tick':
+        sfx.playTntTick(Boolean(ev.urgent));
+        break;
+      case 'explode':
+        sfx.playExplosion(Boolean(ev.big || (ev.r && ev.r >= 180)));
+        break;
+      case 'vampire_drain':
+        sfx.playVampire();
+        break;
+      case 'magnet_pull':
+        sfx.playMagnet();
+        break;
+      case 'laser_burn':
+        sfx.playLaser();
+        break;
+      case 'apple':
+        sfx.playApple(kind || 'red_apple');
+        break;
+      case 'jump':
+        sfx.playJump();
+        break;
+      case 'thunk':
+        sfx.playHit(false);
+        break;
+      case 'round_win':
+        sfx.playRoundWin();
+        break;
+      case 'match_win':
+        sfx.playMatchWin();
+        break;
+      case 'boss_spawn':
+        sfx.playExplosion(false);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// --- HUD Rendering ---
+
+function renderDots(el, wins) {
+  if (!el) return;
+  let html = '';
+  for (let i = 0; i < BO5_WINS; i++) {
+    html += `<span class="bo5-dot${i < wins ? ' won' : ''}"></span>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderStatusPills(el, p) {
+  if (!el || !p) return;
+  const pills = [];
+  if (p.ps > 0) pills.push('<span class="status-pill poison">中毒</span>');
+  if (p.el > 0) pills.push('<span class="status-pill electro">电击</span>');
+  if (p.bn) pills.push('<span class="status-pill burn">灼烧</span>');
+  if (p.bo > 0) pills.push('<span class="status-pill balloon">浮空</span>');
+  if (p.ex) pills.push('<span class="status-pill exhausted">力竭</span>');
+  el.innerHTML = pills.join('');
+}
+
+function renderEquipStrip(el, eqArr, playerIdx) {
+  if (!el) return;
+  const arr = Array.isArray(eqArr) ? eqArr : [0, 0, 0, 0, 0, 0];
+  const key = arr.join(',');
+  if (lastEquipStripKey[playerIdx] === key) return;
+  lastEquipStripKey[playerIdx] = key;
+
+  const ownedMap = {
+    helmet: arr[0] > 0,
+    chestplate: arr[1] > 0 && arr[2] > 0,
+    boots: arr[3] > 0,
+    bracers: arr[4] > 0,
+    longbow: arr[5] > 0,
+  };
+  const chestHp = arr[2] || 0;
+
+  el.innerHTML = EQUIPMENT_ORDER.map((id) => {
+    const item = EQUIPMENT[id];
+    const owned = ownedMap[id];
+    let durBar = '';
+    if (id === 'chestplate' && owned) {
+      const pct = Math.max(0, Math.min(100, (chestHp / CHESTPLATE_MAX_DURABILITY) * 100));
+      const cls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
+      durBar = `<span class="equip-dur-track"><span class="equip-dur-fill${cls}" style="width:${pct}%"></span></span>`;
+    }
+    const title = id === 'chestplate' && owned
+      ? `${item.zhName} (${chestHp}/${CHESTPLATE_MAX_DURABILITY})`
+      : item.zhName;
+    return `<span class="equip-mini${owned ? ' owned' : ''}" style="--eq-color:${item.color}" title="${title}">${drawEquipIconSVG(id)}${durBar}</span>`;
+  }).join('');
+}
+
+function buildShopPayload() {
+  if (!econ) return null;
+  const isPvp = econ.mode === 'pvp';
+  return {
+    mode: econ.mode,
+    round: world ? world.round : 1,
+    wave: world ? world.wave : 1,
+    nextWave: world ? world.wave + 1 : 2,
+    scores: world ? [world.scores[0], world.scores[1]] : [0, 0],
+    gold: [econ.gold[0], econ.gold[1]],
+    equip: [cloneEquip(econ.equip[0]), cloneEquip(econ.equip[1])],
+    ready: [Boolean(shopReady[0]), Boolean(shopReady[1])],
+    countdown: isPvp ? Math.max(0, Math.ceil(shopCountdown)) : null,
+    incomeNote: [econ.incomeNote[0] || '', econ.incomeNote[1] || ''],
+  };
+}
+
+function renderShopUI(shop) {
+  if (!ui.shopModal || !shop) return;
+  const me = localPlayerId();
+  const opp = me === 0 ? 1 : 0;
+  const isPvp = shop.mode === 'pvp';
+  const myGold = Math.floor(shop.gold?.[me] || 0);
+  const myEquip = cloneEquip(shop.equip?.[me]);
+  const oppGold = Math.floor(shop.gold?.[opp] || 0);
+  const note = shop.incomeNote?.[me] || '';
+
+  if (ui.shopTitle) {
+    ui.shopTitle.textContent = isPvp ? '战前补给商店' : '波次整备商店';
+  }
+  if (ui.shopSubtitle) {
+    if (isPvp) {
+      const nextArena = ARENAS[world?.arenaIndex ?? renderState?.ai ?? 0]?.name || '';
+      ui.shopSubtitle.textContent = `第 ${shop.round || 1} 回合${nextArena ? ' · ' + nextArena : ''} · 选择本局装备`;
+    } else {
+      const nw = shop.nextWave || (shop.wave || 1) + 1;
+      const bossNote = nw % 5 === 0 ? ' · 下一波 BOSS 来袭!' : '';
+      ui.shopSubtitle.textContent = `第 ${shop.wave || 1} 波已击破 · 准备迎战第 ${nw} 波${bossNote}`;
+    }
+  }
+  if (ui.shopScore) {
+    ui.shopScore.textContent = isPvp
+      ? `比分 ${shop.scores?.[0] || 0} : ${shop.scores?.[1] || 0}`
+      : `波次 ${shop.wave || 1}`;
+  }
+  if (ui.shopTimer) {
+    if (isPvp && typeof shop.countdown === 'number') {
+      ui.shopTimer.classList.remove('hidden');
+      ui.shopTimer.textContent = `${Math.max(0, shop.countdown)}s`;
+      ui.shopTimer.classList.toggle('urgent', shop.countdown <= 3);
+    } else {
+      ui.shopTimer.classList.add('hidden');
+    }
+  }
+  if (ui.shopGold) {
+    ui.shopGold.textContent = `${myGold}G`;
+  }
+  if (ui.shopOppStatus) {
+    if (isPvp) {
+      ui.shopOppStatus.classList.remove('hidden');
+      const oppReady = Boolean(shop.ready?.[opp]);
+      ui.shopOppStatus.textContent = oppReady ? `对手 ${oppGold}G · 已就绪 ✓` : `对手 ${oppGold}G · 选购中`;
+      ui.shopOppStatus.classList.toggle('ready', oppReady);
+    } else {
+      ui.shopOppStatus.classList.add('hidden');
+    }
+  }
+  if (ui.shopIncomeBanner) {
+    if (note) {
+      ui.shopIncomeBanner.classList.remove('hidden');
+      ui.shopIncomeBanner.textContent = note;
+    } else {
+      ui.shopIncomeBanner.classList.add('hidden');
+    }
+  }
+  if (ui.shopGrid) {
+    ui.shopGrid.innerHTML = EQUIPMENT_ORDER.map((id) => {
+      const item = EQUIPMENT[id];
+      const owned = Boolean(myEquip[id]);
+      let durBlock = '';
+      let btnHtml = '';
+
+      if (id === 'chestplate' && owned) {
+        const hp = myEquip.chestplateHp;
+        const pct = Math.max(0, Math.min(100, (hp / CHESTPLATE_MAX_DURABILITY) * 100));
+        const fillCls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
+        durBlock = `
+          <div class="shop-dur-wrap">
+            <div class="shop-dur-label">耐久 ${hp} / ${CHESTPLATE_MAX_DURABILITY}</div>
+            <div class="shop-dur-track"><div class="shop-dur-fill${fillCls}" style="width:${pct}%"></div></div>
+          </div>
+        `;
+        if (hp < CHESTPLATE_MAX_DURABILITY) {
+          const canRep = canRepairChestplate(myGold, myEquip);
+          btnHtml = `<button type="button" class="btn shop-buy-btn repair" data-shop-action="repair"${canRep ? '' : ' disabled'}>修复 ${CHESTPLATE_REPAIR_COST}G</button>`;
+        } else {
+          btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 (满耐久)</button>`;
+        }
+      } else if (owned) {
+        btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 ✓</button>`;
+      } else {
+        const affordable = canBuyEquip(myGold, myEquip, id);
+        btnHtml = `<button type="button" class="btn primary shop-buy-btn" data-shop-action="buy" data-item="${id}"${affordable ? '' : ' disabled'}>购买 ${item.price}G</button>`;
+      }
+
+      return `
+        <div class="shop-item${owned ? ' owned' : ''}">
+          <div class="shop-item-icon" style="border-color:${owned ? item.color : ''}">${drawEquipIconSVG(id)}</div>
+          <div class="shop-item-name">${item.zhName}</div>
+          <div class="shop-item-price">${item.price}G</div>
+          <div class="shop-item-stat">${item.statsText}</div>
+          <div class="shop-item-desc">${item.desc}</div>
+          ${durBlock}
+          ${btnHtml}
+        </div>
+      `;
+    }).join('');
+  }
+  if (ui.btnShopReady) {
+    if (isPvp) {
+      const iReady = Boolean(shop.ready?.[me]);
+      ui.btnShopReady.textContent = iReady ? '已就绪 · 点击取消' : '准备就绪 (Ready)';
+      ui.btnShopReady.classList.toggle('secondary', iReady);
+      ui.btnShopReady.classList.toggle('primary', !iReady);
+    } else {
+      ui.btnShopReady.textContent = '进入下一波 →';
+      ui.btnShopReady.classList.add('primary');
+      ui.btnShopReady.classList.remove('secondary');
+    }
+  }
+}
+
+function openShopHost(broadcast = true) {
+  if (!econ || !world) return;
+  phase = 'shop';
+  cancelLocalDrag(false);
+  keys.crouch = false;
+  hideRoundBanner();
+  shopReady = [false, false];
+  shopCountdown = econ.mode === 'pvp' ? SHOP_PVP_DURATION : 0;
+  lastShopSecondShown = Math.ceil(shopCountdown);
+  lastShopTickBroadcast = performance.now();
+
+  world.setEquipment(0, econ.equip[0]);
+  if (econ.mode === 'pvp') world.setEquipment(1, econ.equip[1]);
+  world.syncGold(econ.gold);
+
+  const payload = buildShopPayload();
+  renderShopUI(payload);
+  if (ui.shopModal) ui.shopModal.classList.remove('hidden');
+
+  if (mode === 'host' && broadcast) {
+    net.send({ t: 'shop_state', shop: payload, snap: world.getSnapshot([]) });
+  }
+}
+
+function closeShopAndStartRoundHost() {
+  if (phase !== 'shop') return;
+  phase = 'combat';
+  shopReady = [false, false];
+  cancelLocalDrag(false);
+  keys.crouch = false;
+  if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  renderer.clearEffects();
+  renderer.clearDecals();
+
+  if (world && econ) {
+    world.setEquipment(0, econ.equip[0]);
+    if (econ.mode === 'pvp') world.setEquipment(1, econ.equip[1]);
+    world.syncGold(econ.gold);
+    const snap = world.getSnapshot([]);
+    renderState = snap;
+    lastDockArrowId = null;
+    renderArrowDock(snap.p?.[localPlayerId()]?.at);
+    updateHud(snap);
+    if (mode === 'host') {
+      net.send({ t: 'shop_end', snap });
+    }
+  }
+}
+
+function handleHostShopAction(pid, action, itemId = null) {
+  if (phase !== 'shop' || !econ || !world) return;
+  let changed = false;
+
+  if (action === 'buy') {
+    const res = buyEquip(econ, pid, itemId);
+    if (res.ok) {
+      changed = true;
+      world.setEquipment(pid, econ.equip[pid]);
+      world.syncGold(econ.gold);
+      if (pid === 0) sfx.playShopBuy();
+    }
+  } else if (action === 'repair') {
+    const res = repairChestplate(econ, pid);
+    if (res.ok) {
+      changed = true;
+      world.setEquipment(pid, econ.equip[pid]);
+      world.syncGold(econ.gold);
+      if (pid === 0) sfx.playShopBuy();
+    }
+  } else if (action === 'ready') {
+    if (econ.mode === 'solo') {
+      world.nextRound();
+      closeShopAndStartRoundHost();
+      return;
+    }
+    shopReady[pid] = !shopReady[pid];
+    changed = true;
+    if (shopReady[0] && shopReady[1]) {
+      closeShopAndStartRoundHost();
+      return;
+    }
+  }
+
+  if (changed) {
+    const payload = buildShopPayload();
+    const snap = world.getSnapshot([]);
+    renderState = snap;
+    renderShopUI(payload);
+    updateHud(snap);
+    if (mode === 'host') {
+      net.send({ t: 'shop_state', shop: payload, snap });
+    }
+  }
+}
+
+function applyGoldEvents(events) {
+  if (!events || !events.length || !econ || !world) return;
+  let changed = false;
+  for (const ev of events) {
+    if (ev.e === 'gold_gain' && (ev.p === 0 || ev.p === 1)) {
+      if (mode === 'solo' && ev.p !== 0) continue;
+      econ.gold[ev.p] += Math.max(0, Math.floor(Number(ev.amt) || 0));
+      changed = true;
+    }
+  }
+  if (changed) world.syncGold(econ.gold);
+}
+
+let lastDockArrowId = null;
+
+function updateHud(state) {
+  if (!state || !state.p || state.p.length < 2) return;
+  const [p1, p2] = state.p;
+  const isSolo = state.md === 'solo' || mode === 'solo';
+
+  const p1MaxHp = Math.max(1, p1.mh || 100);
+  const p2MaxHp = Math.max(1, p2.mh || 100);
+  const p1MaxSt = Math.max(1, p1.ms || 100);
+  const p2MaxSt = Math.max(1, p2.ms || 100);
+
+  if (ui.p1HpBar) ui.p1HpBar.style.width = `${Math.max(0, Math.min(100, (p1.hp / p1MaxHp) * 100))}%`;
+  if (ui.p2HpBar) ui.p2HpBar.style.width = `${Math.max(0, Math.min(100, (p2.hp / p2MaxHp) * 100))}%`;
+  if (ui.p1HpText) ui.p1HpText.textContent = String(Math.max(0, Math.ceil(p1.hp)));
+  if (ui.p2HpText) ui.p2HpText.textContent = String(Math.max(0, Math.ceil(p2.hp)));
+
+  if (ui.p1StBar) {
+    ui.p1StBar.style.width = `${Math.max(0, Math.min(100, (p1.st / p1MaxSt) * 100))}%`;
+    ui.p1StBar.classList.toggle('exhausted', Boolean(p1.ex));
+    ui.p1StBar.parentElement?.classList.toggle('exhausted', Boolean(p1.ex));
+  }
+  if (ui.p2StBar) {
+    ui.p2StBar.style.width = `${Math.max(0, Math.min(100, (p2.st / p2MaxSt) * 100))}%`;
+    ui.p2StBar.classList.toggle('exhausted', Boolean(p2.ex));
+    ui.p2StBar.parentElement?.classList.toggle('exhausted', Boolean(p2.ex));
+  }
+  if (ui.p1StText) ui.p1StText.textContent = String(Math.max(0, Math.floor(p1.st)));
+  if (ui.p2StText) ui.p2StText.textContent = String(Math.max(0, Math.floor(p2.st)));
+
+  renderStatusPills(ui.p1Status, p1);
+  renderStatusPills(ui.p2Status, p2);
+  renderEquipStrip(ui.p1EquipStrip, p1.eq, 0);
+  renderEquipStrip(ui.p2EquipStrip, p2.eq, 1);
+
+  if (ui.p1GoldText) ui.p1GoldText.textContent = `${Math.floor(p1.gd || 0)}G`;
+  if (ui.p2GoldText) {
+    ui.p2GoldText.classList.toggle('hidden', isSolo);
+    if (!isSolo) ui.p2GoldText.textContent = `${Math.floor(p2.gd || 0)}G`;
+  }
+
+  if (ui.arenaLabel) {
+    const arena = ARENAS[state.ai] || ARENAS.find((a) => a.id === state.m);
+    ui.arenaLabel.textContent = arena?.name || state.m || '';
+  }
+
+  if (isSolo) {
+    if (ui.p1Dots) ui.p1Dots.classList.add('hidden');
+    if (ui.p2Dots) ui.p2Dots.classList.add('hidden');
+    if (ui.soloMeta) {
+      ui.soloMeta.classList.remove('hidden');
+      const bossTag = state.bs ? ' · BOSS' : '';
+      ui.soloMeta.textContent = `波次 ${state.wv || 1} · 击杀 ${state.kl || 0}${bossTag}`;
+    }
+  } else {
+    if (ui.p1Dots) {
+      ui.p1Dots.classList.remove('hidden');
+      renderDots(ui.p1Dots, state.sc?.[0] || 0);
+    }
+    if (ui.p2Dots) {
+      ui.p2Dots.classList.remove('hidden');
+      renderDots(ui.p2Dots, state.sc?.[1] || 0);
+    }
+    if (ui.soloMeta) ui.soloMeta.classList.add('hidden');
+  }
+
+  // Keep blind-box active arrow icon updated on the bottom dock.
+  const localArrow = state.p[localPlayerId()]?.at;
+  if (randomMode && localArrow && localArrow !== lastDockArrowId) {
+    lastDockArrowId = localArrow;
+    renderArrowDock(localArrow);
+  }
+
+  // Round / Wave Transition & Match Over
+  if (state.w !== -1) {
+    cancelLocalDrag(false);
+    const mw = typeof state.mw === 'number' ? state.mw : -1;
+
+    if (mw !== -1 && !victoryShown) {
+      victoryShown = true;
+      clearRoundTimer();
+      hideRoundBanner();
+      rematchVotes = [false, false];
+
+      if (isSolo) {
+        if (ui.victoryReason) ui.victoryReason.textContent = state.wr || '挑战结束';
+        if (ui.victoryTitle) ui.victoryTitle.textContent = `到达第 ${state.wv || 1} 波`;
+        if (ui.victoryScore) ui.victoryScore.textContent = `累计击杀 ${state.kl || 0} 名弓箭手`;
+        if (ui.btnRematch) ui.btnRematch.textContent = '再来一局';
+      } else {
+        const me = localPlayerId();
+        const iWon = mw === me;
+        if (ui.victoryReason) ui.victoryReason.textContent = state.wr || 'BO5 对决结束';
+        if (ui.victoryTitle) ui.victoryTitle.textContent = iWon ? '你赢得比赛!' : (mw === 0 ? 'P1 蓝方获胜!' : 'P2 红方获胜!');
+        if (ui.victoryScore) ui.victoryScore.textContent = `最终比分 ${state.sc?.[0] || 0} : ${state.sc?.[1] || 0}`;
+        if (ui.btnRematch) ui.btnRematch.textContent = '再来一局 (Rematch)';
+      }
+
+      if (ui.rematchStatus) ui.rematchStatus.textContent = '';
+      if (ui.btnRematch) ui.btnRematch.disabled = false;
+      if (ui.victoryModal) ui.victoryModal.classList.remove('hidden');
+    } else if (mw === -1) {
+      const key = `${mode}:${state.rd}:${state.wv}:${state.w}`;
+      if (roundBannerKey !== key) {
+        roundBannerKey = key;
+
+        if ((mode === 'solo' || mode === 'host') && econ && world && roundSettledKey !== key) {
+          roundSettledKey = key;
+          const wasBossWave = Boolean(world.bossActive);
+          settleRoundEconomy(econ, econ.mode, {
+            winnerId: state.w,
+            winReason: state.wr,
+            wasBossWave,
+            archers: world.archers,
+          });
+          world.syncGold(econ.gold);
+        }
+
+        if (isSolo && state.w === 0) {
+          const nextWave = (state.wv || 1) + 1;
+          const isBossNext = nextWave % 5 === 0;
+          const incomeNote = econ?.incomeNote?.[0] || '';
+          if (isBossNext) {
+            showRoundBanner('巨型 BOSS 来袭!', `${incomeNote ? incomeNote + ' · ' : ''}第 ${nextWave} 波高能预警`);
+          } else {
+            showRoundBanner(`波次 ${state.wv || 1} 击破!`, incomeNote || `累计击杀 ${state.kl || 0}`);
+          }
+          clearRoundTimer();
+          roundTimer = setTimeout(() => {
+            roundTimer = null;
+            if (mode === 'solo' && world) {
+              openShopHost(false);
+            }
+          }, SOLO_WAVE_DELAY_MS);
+        } else if (!isSolo) {
+          const winnerLabel = state.w === 0 ? 'P1 蓝方' : 'P2 红方';
+          const myNote = econ?.incomeNote?.[localPlayerId()] || '';
+          showRoundBanner(
+            `${winnerLabel} 拿下第 ${state.rd || 1} 回合!`,
+            myNote || `当前比分 ${state.sc?.[0] || 0} : ${state.sc?.[1] || 0} · 准备进入整备商店...`
+          );
+          if (mode === 'host') {
+            clearRoundTimer();
+            roundTimer = setTimeout(() => {
+              roundTimer = null;
+              if (mode === 'host' && world && econ) {
+                roundBannerKey = '';
+                renderer.clearEffects();
+                renderer.clearDecals();
+                world.pendingEquipment = [cloneEquip(econ.equip[0]), cloneEquip(econ.equip[1])];
+                world.syncGold(econ.gold);
+                world.nextRound();
+                const snap = world.getSnapshot([]);
+                renderState = snap;
+                openShopHost(true);
+              }
+            }, PVP_ROUND_DELAY_MS);
+          }
+        }
+      }
+    }
+  }
+}
+
+function advanceNextRound() {
+  if (!world) return;
+  roundBannerKey = '';
+  cancelLocalDrag(false);
+  hideRoundBanner();
+  renderer.clearEffects();
+  renderer.clearDecals();
+  world.nextRound();
+  const snap = world.getSnapshot([]);
+  renderState = snap;
+  lastDockArrowId = null;
+  renderArrowDock(snap.p?.[localPlayerId()]?.at);
+  updateHud(snap);
+  if (mode === 'host') {
+    net.send({ t: 'round', snap });
+  }
+}
+
+function updateRematchText() {
+  if (!ui.rematchStatus) return;
+  if (mode === 'solo') {
+    ui.rematchStatus.textContent = '';
+    return;
+  }
+  const me = localPlayerId();
+  const opp = me === 0 ? 1 : 0;
+  if (rematchVotes[me] && !rematchVotes[opp]) {
+    ui.rematchStatus.textContent = '已准备，等待对手点击“再来一局”...';
+  } else if (!rematchVotes[me] && rematchVotes[opp]) {
+    ui.rematchStatus.textContent = '对手已准备好，点击“再来一局”立即开战!';
+  } else {
+    ui.rematchStatus.textContent = '';
+  }
+}
+
+function setPaused(nextPaused) {
+  if (mode === 'lobby') return;
+  paused = Boolean(nextPaused);
+  if (paused) {
+    cancelLocalDrag(true);
+    keys.crouch = false;
+    if (ui.pauseModal) ui.pauseModal.classList.remove('hidden');
+  } else {
+    if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
+  }
+}
+
+function showMatchUI() {
+  if (ui.lobbyOverlay) ui.lobbyOverlay.classList.add('hidden');
+  if (ui.roomModal) ui.roomModal.classList.add('hidden');
+  if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+  if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
+  hideRoundBanner();
+  if (ui.hud) ui.hud.classList.remove('hidden');
+  if (ui.topCenterBar) ui.topCenterBar.classList.remove('hidden');
+  if (ui.arrowDock) ui.arrowDock.classList.remove('hidden');
+  if (ui.btnPause) ui.btnPause.classList.remove('hidden');
+
+  const me = localPlayerId();
+  if (ui.btnJumpP1) ui.btnJumpP1.disabled = me !== 0;
+  if (ui.btnJumpP2) ui.btnJumpP2.disabled = me !== 1;
+  renderArrowDock();
+}
+
+function returnToLobby(notice = '') {
+  clearRoundTimer();
+  net.destroy();
+  mode = 'lobby';
+  phase = 'combat';
+  paused = false;
+  world = null;
+  econ = null;
+  shopStateClient = null;
+  shopReady = [false, false];
+  shopCountdown = 0;
+  roundSettledKey = '';
+  lastEquipStripKey[0] = '';
+  lastEquipStripKey[1] = '';
+  renderState = null;
+  prevSnap = null;
+  currSnap = null;
+  lastDockArrowId = null;
+  roundBannerKey = '';
+  victoryShown = false;
+  rematchVotes = [false, false];
+  keys.crouch = false;
+  cancelLocalDrag(false);
+  renderer.clearEffects();
+  renderer.clearDecals();
+
+  if (ui.hud) ui.hud.classList.add('hidden');
+  if (ui.topCenterBar) ui.topCenterBar.classList.add('hidden');
+  if (ui.arrowDock) ui.arrowDock.classList.add('hidden');
+  if (ui.btnPause) ui.btnPause.classList.add('hidden');
+  if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
+  if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+  if (ui.roomModal) ui.roomModal.classList.add('hidden');
+  hideRoundBanner();
+  if (ui.lobbyOverlay) ui.lobbyOverlay.classList.remove('hidden');
+
+  if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
+  if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
+  if (ui.hostStatus) ui.hostStatus.textContent = notice || '点击“生成房间码”等待好友加入。';
+  if (ui.joinStatus) ui.joinStatus.textContent = '';
+  if (notice && ui.roomModal) ui.roomModal.classList.remove('hidden');
+  refreshLoadoutUI();
+}
+
+function startSolo() {
+  sfx.unlock();
+  clearRoundTimer();
+  net.destroy();
+  mode = 'solo';
+  phase = 'combat';
+  paused = false;
+  victoryShown = false;
+  roundBannerKey = '';
+  roundSettledKey = '';
+  lastEquipStripKey[0] = '';
+  lastEquipStripKey[1] = '';
+  activeSlot = 0;
+  lastDockArrowId = null;
+  rematchVotes = [false, false];
+  renderer.clearEffects();
+  renderer.clearDecals();
+
+  econ = createEconomyState('solo');
+  world = new PhysicsWorld({
+    mode: 'solo',
+    arenaIndex: 0,
+    loadouts: [[...loadoutSlots], [...DEFAULT_LOADOUT]],
+    randomMode,
+  });
+  world.setEquipment(0, econ.equip[0]);
+  world.syncGold(econ.gold);
+  world.selectArrowSlot(0, activeSlot);
+  renderState = world.getSnapshot([]);
+  if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  showMatchUI();
+  updateHud(renderState);
+}
+
+function startHostMatch() {
+  clearRoundTimer();
+  mode = 'host';
+  phase = 'shop';
+  paused = false;
+  victoryShown = false;
+  roundBannerKey = '';
+  roundSettledKey = '';
+  lastEquipStripKey[0] = '';
+  lastEquipStripKey[1] = '';
+  activeSlot = 0;
+  lastDockArrowId = null;
+  p2Loadout = pendingClientHello ? normalizeLoadout(pendingClientHello.loadout) : [...DEFAULT_LOADOUT];
+  p2RandomMode = pendingClientHello ? Boolean(pendingClientHello.randomMode) : randomMode;
+  pendingClientHello = null;
+  rematchVotes = [false, false];
+  renderer.clearEffects();
+  renderer.clearDecals();
+
+  econ = createEconomyState('pvp');
+  world = new PhysicsWorld({
+    mode: 'pvp',
+    arenaIndex: 0,
+    loadouts: [[...loadoutSlots], [...p2Loadout]],
+    randomMode: Boolean(randomMode || p2RandomMode),
+  });
+  world.setEquipment(0, econ.equip[0]);
+  world.setEquipment(1, econ.equip[1]);
+  world.syncGold(econ.gold);
+  world.selectArrowSlot(0, activeSlot);
+  showMatchUI();
+  openShopHost(false);
+  const snap = world.getSnapshot([]);
+  renderState = snap;
+  net.send({ t: 'init', snap, randomMode, shop: buildShopPayload() });
+  updateHud(renderState);
+}
+
+function resetMatchHost() {
+  if (!world) return;
+  clearRoundTimer();
+  victoryShown = false;
+  roundBannerKey = '';
+  roundSettledKey = '';
+  lastEquipStripKey[0] = '';
+  lastEquipStripKey[1] = '';
+  rematchVotes = [false, false];
+  cancelLocalDrag(false);
+  hideRoundBanner();
+  if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+  if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  renderer.clearEffects();
+  renderer.clearDecals();
+  lastDockArrowId = null;
+
+  if (mode === 'solo') {
+    phase = 'combat';
+    econ = createEconomyState('solo');
+    world.resetMatch({
+      mode: 'solo',
+      arenaIndex: 0,
+      loadouts: [[...loadoutSlots], [...DEFAULT_LOADOUT]],
+      randomMode,
+      equipment: [econ.equip[0], createEmptyEquip()],
+      gold: econ.gold,
+    });
+  } else {
+    econ = createEconomyState('pvp');
+    world.resetMatch({
+      mode: 'pvp',
+      arenaIndex: 0,
+      loadouts: [[...loadoutSlots], [...p2Loadout]],
+      randomMode: Boolean(randomMode || p2RandomMode),
+      equipment: [econ.equip[0], econ.equip[1]],
+      gold: econ.gold,
+    });
+    openShopHost(false);
+  }
+  world.selectArrowSlot(0, activeSlot);
+  const snap = world.getSnapshot([]);
+  renderState = snap;
+  renderArrowDock(snap.p?.[localPlayerId()]?.at);
+  updateHud(renderState);
+  if (mode === 'host') {
+    net.send({ t: 'reset', snap, shop: buildShopPayload() });
+  }
+}
+
+function applyClientSnapshot(snap) {
+  if (!currSnap) {
+    prevSnap = cloneSnap(snap);
+    currSnap = cloneSnap(snap);
+  } else {
+    prevSnap = currSnap;
+    currSnap = cloneSnap(snap);
+  }
+  snapTime = performance.now();
+  if (snap.ev && snap.ev.length > 0) {
+    handleEventsForAudioAndVFX(snap.ev);
+  }
+  updateHud(snap);
+}
+
+function buildInterpolatedState(now) {
+  if (!currSnap) return null;
+  if (!prevSnap) return currSnap;
+  const alpha = Math.max(0, Math.min(1, (now - snapTime) / INTERP_WINDOW_MS));
+  const out = cloneSnap(currSnap);
+
+  for (let i = 0; i < 2; i++) {
+    const a = prevSnap.p?.[i];
+    const b = currSnap.p?.[i];
+    if (!a || !b || !Array.isArray(b.b) || !Array.isArray(a.b)) continue;
+    for (let j = 0; j < b.b.length; j++) {
+      if (!a.b[j] || !b.b[j]) continue;
+      out.p[i].b[j][0] = lerp(a.b[j][0], b.b[j][0], alpha);
+      out.p[i].b[j][1] = lerp(a.b[j][1], b.b[j][1], alpha);
+      out.p[i].b[j][2] = lerpAngle(a.b[j][2], b.b[j][2], alpha);
+    }
+    out.p[i].ag = lerpAngle(a.ag, b.ag, alpha);
+  }
+
+  if (Array.isArray(currSnap.ar) && Array.isArray(prevSnap.ar)) {
+    const prevArrows = new Map(prevSnap.ar.map((x) => [x[0], x]));
+    out.ar = currSnap.ar.map((cur) => {
+      const old = prevArrows.get(cur[0]);
+      if (!old) return cur;
+      const next = cur.slice();
+      next[1] = lerp(old[1], cur[1], alpha);
+      next[2] = lerp(old[2], cur[2], alpha);
+      next[3] = lerpAngle(old[3], cur[3], alpha);
+      if (typeof cur[6] === 'number' && typeof old[6] === 'number') {
+        next[6] = lerpAngle(old[6], cur[6], alpha);
+      }
+      return next;
+    });
+  }
+
+  if (Array.isArray(currSnap.sa) && Array.isArray(prevSnap.sa)) {
+    const prevStuck = new Map(prevSnap.sa.map((x) => [x[0], x]));
+    out.sa = currSnap.sa.map((cur) => {
+      const old = prevStuck.get(cur[0]);
+      if (!old) return cur;
+      const next = cur.slice();
+      next[1] = lerp(old[1], cur[1], alpha);
+      next[2] = lerp(old[2], cur[2], alpha);
+      next[3] = lerpAngle(old[3], cur[3], alpha);
+      return next;
+    });
+  }
+
+  if (Array.isArray(currSnap.hl) && Array.isArray(prevSnap.hl)) {
+    const prevHelmets = new Map(prevSnap.hl.map((x) => [x[0], x]));
+    out.hl = currSnap.hl.map((cur) => {
+      const old = prevHelmets.get(cur[0]);
+      if (!old) return cur;
+      const next = cur.slice();
+      next[1] = lerp(old[1], cur[1], alpha);
+      next[2] = lerp(old[2], cur[2], alpha);
+      next[3] = lerpAngle(old[3], cur[3], alpha);
+      return next;
+    });
+  }
+
+  if (Array.isArray(currSnap.bl) && Array.isArray(prevSnap.bl)) {
+    const prevBalloons = new Map(prevSnap.bl.map((x) => [x[0], x]));
+    out.bl = currSnap.bl.map((cur) => {
+      const old = prevBalloons.get(cur[0]);
+      if (!old) return cur;
+      const next = cur.slice();
+      next[1] = lerp(old[1], cur[1], alpha);
+      next[2] = lerp(old[2], cur[2], alpha);
+      next[3] = lerp(old[3], cur[3], alpha);
+      next[4] = lerp(old[4], cur[4], alpha);
+      return next;
+    });
+  }
+
+  if (Array.isArray(currSnap.ap) && Array.isArray(prevSnap.ap)) {
+    const prevApples = new Map(prevSnap.ap.map((x) => [x[0], x]));
+    out.ap = currSnap.ap.map((cur) => {
+      const old = prevApples.get(cur[0]);
+      if (!old) return cur;
+      const next = cur.slice();
+      next[1] = lerp(old[1], cur[1], alpha);
+      next[2] = lerp(old[2], cur[2], alpha);
+      return next;
+    });
+  }
+
+  return out;
+}
+
+// --- Network Callbacks ---
+
+net.onConnected = () => {
+  if (net.isHost) {
+    if (ui.hostStatus) ui.hostStatus.textContent = '对手已加入，正在开战...';
+    startHostMatch();
+  } else {
+    // Client sends chosen 6-slot loadout immediately on connect.
+    net.send({ t: 'hello', loadout: [...loadoutSlots], randomMode });
+  }
+};
+
+net.onDisconnect = () => {
+  if (mode === 'host' || mode === 'client') {
+    returnToLobby('对手已断开连接。');
+  }
+};
+
+net.onMessage = (msg) => {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.t === 'hello' && net.isHost) {
+    if (world && mode === 'host') {
+      p2Loadout = normalizeLoadout(msg.loadout);
+      p2RandomMode = Boolean(msg.randomMode);
+      world.setLoadout(1, p2Loadout, Boolean(randomMode || p2RandomMode));
+    } else {
+      pendingClientHello = { loadout: msg.loadout, randomMode: msg.randomMode };
+    }
+    return;
+  }
+
+  if (mode === 'host') {
+    if (msg.t === 'in' && world) {
+      world.setInput(1, {
+        crouch: Boolean(msg.crouch),
+        aim: Boolean(msg.aim),
+        ang: Number.isFinite(msg.ang) ? msg.ang : Math.PI,
+        pwr: Number.isFinite(msg.pwr) ? msg.pwr : 0,
+        slot: typeof msg.slot === 'number' ? msg.slot : undefined,
+      });
+    } else if (msg.t === 'act' && world) {
+      if (phase !== 'shop') {
+        if (msg.kind === 'shoot') {
+          if (typeof msg.slot === 'number') world.selectArrowSlot(1, msg.slot);
+          world.shoot(1, Number(msg.ang) || Math.PI, Number(msg.pwr) || 0.1);
+        } else if (msg.kind === 'jump') {
+          world.jump(1);
+        }
+      }
+    } else if (msg.t === 'shop_buy' && world) {
+      handleHostShopAction(1, 'buy', msg.item);
+    } else if (msg.t === 'shop_repair' && world) {
+      handleHostShopAction(1, 'repair');
+    } else if (msg.t === 'shop_ready' && world) {
+      handleHostShopAction(1, 'ready');
+    } else if (msg.t === 'rematch') {
+      rematchVotes[1] = true;
+      updateRematchText();
+      if (rematchVotes[0] && rematchVotes[1]) {
+        resetMatchHost();
+      } else {
+        net.send({ t: 'rv', votes: rematchVotes });
+      }
+    }
+    return;
+  }
+
+  if (mode === 'client' || msg.t === 'init') {
+    if (msg.t === 'init') {
+      clearRoundTimer();
+      mode = 'client';
+      paused = false;
+      victoryShown = false;
+      roundBannerKey = '';
+      activeSlot = 0;
+      lastDockArrowId = null;
+      lastSentAim = false;
+      lastSentCrouch = false;
+      lastSentSlot = 0;
+      rematchVotes = [false, false];
+      prevSnap = null;
+      currSnap = null;
+      roundSettledKey = '';
+      lastEquipStripKey[0] = '';
+      lastEquipStripKey[1] = '';
+      renderer.clearEffects();
+      renderer.clearDecals();
+      showMatchUI();
+      if (msg.snap) applyClientSnapshot(msg.snap);
+      if (msg.shop) {
+        phase = 'shop';
+        shopStateClient = msg.shop;
+        renderShopUI(msg.shop);
+        if (ui.shopModal) ui.shopModal.classList.remove('hidden');
+      } else {
+        phase = 'combat';
+        if (ui.shopModal) ui.shopModal.classList.add('hidden');
+      }
+      net.send({ t: 'hello', loadout: [...loadoutSlots], randomMode });
+    } else if (msg.t === 'st') {
+      applyClientSnapshot(msg);
+    } else if (msg.t === 'shop_state') {
+      phase = 'shop';
+      cancelLocalDrag(false);
+      keys.crouch = false;
+      hideRoundBanner();
+      const prevGold = shopStateClient?.gold?.[1];
+      shopStateClient = msg.shop;
+      if (msg.snap) applyClientSnapshot(msg.snap);
+      if (msg.shop) {
+        if (typeof prevGold === 'number' && msg.shop.gold?.[1] < prevGold) {
+          sfx.playShopBuy();
+        }
+        renderShopUI(msg.shop);
+        if (ui.shopModal) ui.shopModal.classList.remove('hidden');
+      }
+    } else if (msg.t === 'shop_end') {
+      phase = 'combat';
+      cancelLocalDrag(false);
+      keys.crouch = false;
+      roundBannerKey = '';
+      hideRoundBanner();
+      if (ui.shopModal) ui.shopModal.classList.add('hidden');
+      prevSnap = null;
+      currSnap = null;
+      lastDockArrowId = null;
+      renderer.clearEffects();
+      renderer.clearDecals();
+      if (msg.snap) {
+        renderArrowDock(msg.snap.p?.[localPlayerId()]?.at);
+        applyClientSnapshot(msg.snap);
+      }
+    } else if (msg.t === 'round') {
+      roundBannerKey = '';
+      cancelLocalDrag(false);
+      hideRoundBanner();
+      prevSnap = null;
+      currSnap = null;
+      lastDockArrowId = null;
+      renderer.clearEffects();
+      renderer.clearDecals();
+      if (msg.snap) {
+        renderArrowDock(msg.snap.p?.[localPlayerId()]?.at);
+        applyClientSnapshot(msg.snap);
+      }
+    } else if (msg.t === 'reset') {
+      clearRoundTimer();
+      victoryShown = false;
+      roundBannerKey = '';
+      roundSettledKey = '';
+      lastEquipStripKey[0] = '';
+      lastEquipStripKey[1] = '';
+      rematchVotes = [false, false];
+      cancelLocalDrag(false);
+      hideRoundBanner();
+      prevSnap = null;
+      currSnap = null;
+      lastDockArrowId = null;
+      renderer.clearEffects();
+      renderer.clearDecals();
+      if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+      if (msg.snap) {
+        renderArrowDock(msg.snap.p?.[localPlayerId()]?.at);
+        applyClientSnapshot(msg.snap);
+      }
+      if (msg.shop) {
+        phase = 'shop';
+        shopStateClient = msg.shop;
+        renderShopUI(msg.shop);
+        if (ui.shopModal) ui.shopModal.classList.remove('hidden');
+      } else {
+        phase = 'combat';
+        if (ui.shopModal) ui.shopModal.classList.add('hidden');
+      }
+    } else if (msg.t === 'rv' && Array.isArray(msg.votes)) {
+      rematchVotes = [Boolean(msg.votes[0]), Boolean(msg.votes[1])];
+      updateRematchText();
+    }
+  }
+};
+
+// --- Pointer Controls (Reverse-Drag Slingshot) ---
+
+ui.canvas.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 && e.pointerType === 'mouse') return;
+  if (mode === 'lobby' || phase === 'shop' || paused || !renderState || renderState.w !== -1) return;
+  if (isModalOpen(ui.roomModal) || isModalOpen(ui.pauseModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
+
+  const pid = localPlayerId();
+  if (!renderState.p?.[pid]?.al) return;
+
+  sfx.unlock();
+  sfx.resetDraw();
+
+  const pt = toCanvasCoords(e);
+  drag.active = true;
+  drag.pointerId = e.pointerId;
+  drag.playerId = pid;
+  drag.startX = pt.x;
+  drag.startY = pt.y;
+  drag.curX = pt.x;
+  drag.curY = pt.y;
+  drag.angle = pid === 0 ? -0.15 : Math.PI + 0.15;
+  drag.power = 0.08;
+
+  try { ui.canvas.setPointerCapture(e.pointerId); } catch {}
+
+  if (mode === 'client') {
+    sendClientInput(true);
+  }
+});
+
+ui.canvas.addEventListener('pointermove', (e) => {
+  if (!drag.active || e.pointerId !== drag.pointerId) return;
+  const pt = toCanvasCoords(e);
+  drag.curX = pt.x;
+  drag.curY = pt.y;
+  const dx = drag.startX - pt.x;
+  const dy = drag.startY - pt.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist > 4) {
+    drag.angle = Math.atan2(dy, dx);
+    drag.power = Math.max(0.08, Math.min(1, dist / MAX_DRAG_PX));
+    sfx.playBowCreak(drag.power);
+  }
+});
+
+function releaseShot(e) {
+  if (!drag.active || (e && e.pointerId !== drag.pointerId)) return;
+  const dist = Math.hypot(drag.startX - drag.curX, drag.startY - drag.curY);
+  const pid = drag.playerId;
+  const ang = drag.angle;
+  const pwr = drag.power;
+  drag.active = false;
+  drag.pointerId = null;
+  drag.power = 0;
+
+  if (dist < MIN_DRAG_PX) {
+    if (mode === 'client') sendClientInput(true);
+    return;
+  }
+
+  if (mode === 'client') {
+    sendClientInput(true);
+    net.send({ t: 'act', kind: 'shoot', ang, pwr, slot: activeSlot });
+  } else if (world) {
+    world.selectArrowSlot(pid, activeSlot);
+    world.shoot(pid, ang, pwr);
+  }
+}
+
+ui.canvas.addEventListener('pointerup', releaseShot);
+ui.canvas.addEventListener('pointercancel', () => cancelLocalDrag(true));
+
+// --- Keyboard & Wheel Controls ---
+
+window.addEventListener('keydown', (e) => {
+  const tag = e.target?.tagName;
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA';
+
+  if (e.code === 'Escape') {
+    if (mode === 'lobby') {
+      if (isModalOpen(ui.roomModal)) ui.roomModal.classList.add('hidden');
+      return;
+    }
+    if (!isModalOpen(ui.victoryModal)) {
+      e.preventDefault();
+      setPaused(!paused);
+    }
+    return;
+  }
+
+  if (typing || mode === 'lobby' || phase === 'shop' || paused || isModalOpen(ui.shopModal)) return;
+
+  if (e.code === 'KeyA' || e.code === 'ArrowLeft') {
+    e.preventDefault();
+    if (!e.repeat) selectSlot(activeSlot - 1, true);
+  } else if (e.code === 'KeyD' || e.code === 'ArrowRight') {
+    e.preventDefault();
+    if (!e.repeat) selectSlot(activeSlot + 1, true);
+  } else if (e.code === 'KeyS' || e.code === 'ArrowDown') {
+    e.preventDefault();
+    keys.crouch = true;
+    if (mode === 'client') sendClientInput(true);
+  } else if (e.code === 'KeyW' || e.code === 'ArrowUp' || e.code === 'Space') {
+    e.preventDefault();
+    if (!e.repeat) triggerJump();
+  } else if (/^Digit[1-6]$/.test(e.code)) {
+    const idx = Number(e.code.charAt(5)) - 1;
+    selectSlot(idx, true);
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'KeyS' || e.code === 'ArrowDown') {
+    keys.crouch = false;
+    if (mode === 'client') sendClientInput(true);
+  }
+});
+
+window.addEventListener('wheel', (e) => {
+  if (mode === 'lobby' || phase === 'shop' || paused || isModalOpen(ui.roomModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
+  if (Math.abs(e.deltaY) < 4) return;
+  selectSlot(activeSlot + (e.deltaY > 0 ? 1 : -1), true);
+}, { passive: true });
+
+// --- UI Event Listeners ---
+
+if (ui.loadoutSlots) {
+  ui.loadoutSlots.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-slot]');
+    if (!btn) return;
+    activeEditSlot = Number(btn.dataset.slot) || 0;
+    renderLoadoutSlots();
+  });
+}
+
+if (ui.arrowPool) {
+  ui.arrowPool.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-arrow]');
+    if (!btn) return;
+    const id = btn.dataset.arrow;
+    if (!ARROWS[id]) return;
+    loadoutSlots[activeEditSlot] = id;
+    saveLoadoutPrefs();
+    activeEditSlot = (activeEditSlot + 1) % 6;
+    refreshLoadoutUI();
+  });
+}
+
+if (ui.randomModeToggle) {
+  const evtName = ui.randomModeToggle.tagName === 'INPUT' ? 'change' : 'click';
+  ui.randomModeToggle.addEventListener(evtName, () => {
+    randomMode = ui.randomModeToggle.tagName === 'INPUT'
+      ? Boolean(ui.randomModeToggle.checked)
+      : !randomMode;
+    saveLoadoutPrefs();
+    refreshLoadoutUI();
+  });
+}
+
+if (ui.arrowDock) {
+  ui.arrowDock.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-dock-slot]');
+    if (!btn) return;
+    selectSlot(Number(btn.dataset.dockSlot) || 0, true);
+  });
+}
+
+if (ui.btnJumpP1) {
+  ui.btnJumpP1.addEventListener('click', () => {
+    if (localPlayerId() === 0) triggerJump();
+  });
+}
+
+if (ui.btnJumpP2) {
+  ui.btnJumpP2.addEventListener('click', () => {
+    if (localPlayerId() === 1) triggerJump();
+  });
+}
+
+if (ui.btnPause) ui.btnPause.addEventListener('click', () => setPaused(!paused));
+if (ui.btnResume) ui.btnResume.addEventListener('click', () => setPaused(false));
+if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', () => returnToLobby());
+
+if (ui.optSound) {
+  ui.optSound.addEventListener('change', () => {
+    settings.sound = Boolean(ui.optSound.checked);
+    applySettings();
+    if (settings.sound) sfx.unlock();
+    saveSettings();
+  });
+}
+if (ui.optShake) {
+  ui.optShake.addEventListener('change', () => {
+    settings.shake = Boolean(ui.optShake.checked);
+    applySettings();
+    saveSettings();
+  });
+}
+if (ui.optBlood) {
+  ui.optBlood.addEventListener('change', () => {
+    settings.blood = Boolean(ui.optBlood.checked);
+    applySettings();
+    saveSettings();
+  });
+}
+
+if (ui.btnSolo) ui.btnSolo.addEventListener('click', startSolo);
+
+if (ui.btnOpenOnline) {
+  ui.btnOpenOnline.addEventListener('click', () => {
+    sfx.unlock();
+    if (ui.roomModal) ui.roomModal.classList.remove('hidden');
+  });
+}
+
+if (ui.btnCloseRoom) {
+  ui.btnCloseRoom.addEventListener('click', () => {
+    if (ui.roomModal) ui.roomModal.classList.add('hidden');
+    if (mode === 'lobby' && net.peer && !net.connected) {
+      net.destroy();
+      if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
+      if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
+      if (ui.hostStatus) ui.hostStatus.textContent = '点击“生成房间码”等待好友加入。';
+    }
+  });
+}
+
+if (ui.btnCreateRoom) {
+  ui.btnCreateRoom.addEventListener('click', async () => {
+    ui.btnCreateRoom.disabled = true;
+    if (ui.hostStatus) ui.hostStatus.textContent = '正在创建房间...';
+    try {
+      const code = await net.hostRoom((status) => {
+        if (ui.hostStatus) ui.hostStatus.textContent = status;
+      });
+      if (ui.hostRoomCode) ui.hostRoomCode.textContent = code;
+      if (ui.btnCopyCode) ui.btnCopyCode.disabled = false;
+    } catch (err) {
+      if (ui.hostStatus) ui.hostStatus.textContent = err?.message || '创建失败，请重试';
+    } finally {
+      ui.btnCreateRoom.disabled = false;
+    }
+  });
+}
+
+if (ui.btnCopyCode) {
+  ui.btnCopyCode.addEventListener('click', async () => {
+    const code = net.roomCode;
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      if (ui.hostStatus) ui.hostStatus.textContent = `已复制房间码 ${code}，发给好友即可加入！`;
+    } catch {
+      if (ui.hostStatus) ui.hostStatus.textContent = `房间码为 ${code}（请手动复制）`;
+    }
+  });
+}
+
+if (ui.btnJoinRoom) {
+  ui.btnJoinRoom.addEventListener('click', async () => {
+    const code = ui.joinCodeInput ? ui.joinCodeInput.value.trim() : '';
+    ui.btnJoinRoom.disabled = true;
+    if (ui.joinStatus) ui.joinStatus.textContent = '正在连接房间...';
+    try {
+      await net.joinRoom(code);
+      if (ui.joinStatus) ui.joinStatus.textContent = '连接成功，正在同步...';
+    } catch (err) {
+      if (ui.joinStatus) ui.joinStatus.textContent = err?.message || '加入失败';
+    } finally {
+      ui.btnJoinRoom.disabled = false;
+    }
+  });
+}
+
+if (ui.btnVictoryLobby) ui.btnVictoryLobby.addEventListener('click', () => returnToLobby());
+
+if (ui.shopGrid) {
+  ui.shopGrid.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-shop-action]');
+    if (!btn || btn.disabled) return;
+    sfx.unlock();
+    const action = btn.dataset.shopAction;
+    if (action === 'buy') {
+      const itemId = btn.dataset.item;
+      if (mode === 'client') net.sendShopBuy(itemId);
+      else handleHostShopAction(0, 'buy', itemId);
+    } else if (action === 'repair') {
+      if (mode === 'client') net.sendShopRepair();
+      else handleHostShopAction(0, 'repair');
+    }
+  });
+}
+
+if (ui.btnShopReady) {
+  ui.btnShopReady.addEventListener('click', () => {
+    sfx.unlock();
+    if (mode === 'client') {
+      net.sendShopReady();
+    } else {
+      handleHostShopAction(0, 'ready');
+    }
+  });
+}
+
+if (ui.btnRematch) {
+  ui.btnRematch.addEventListener('click', () => {
+    sfx.unlock();
+    if (mode === 'solo') {
+      resetMatchHost();
+    } else if (mode === 'host') {
+      rematchVotes[0] = true;
+      ui.btnRematch.disabled = true;
+      updateRematchText();
+      if (rematchVotes[0] && rematchVotes[1]) {
+        resetMatchHost();
+      } else {
+        net.send({ t: 'rv', votes: rematchVotes });
+      }
+    } else if (mode === 'client') {
+      rematchVotes[1] = true;
+      ui.btnRematch.disabled = true;
+      updateRematchText();
+      net.send({ t: 'rematch' });
+    }
+  });
+}
+
+// --- Boot UI & Main Loop ---
+
+applySettings();
+refreshLoadoutUI();
+
+let lastFrameMs = performance.now();
+let accumulator = 0;
+
+function frame(now) {
+  const elapsed = Math.min(80, Math.max(0, now - lastFrameMs));
+  lastFrameMs = now;
+  const dt = elapsed / 1000;
+
+  if (mode === 'lobby') {
+    renderer.renderLobbyBackdrop(dt);
+    requestAnimationFrame(frame);
+    return;
+  }
+
+  if ((mode === 'solo' || mode === 'host') && world) {
+    if (phase === 'shop') {
+      if (mode === 'host' && econ) {
+        shopCountdown = Math.max(0, shopCountdown - dt);
+        const sec = Math.ceil(shopCountdown);
+        if (sec !== lastShopSecondShown || now - lastShopTickBroadcast >= 500) {
+          lastShopSecondShown = sec;
+          lastShopTickBroadcast = now;
+          const payload = buildShopPayload();
+          renderShopUI(payload);
+          net.send({ t: 'shop_state', shop: payload });
+        }
+        if (shopCountdown <= 0) {
+          closeShopAndStartRoundHost();
+        }
+      }
+      accumulator = 0;
+    } else {
+      const freezeSim = mode === 'solo' && paused;
+      if (!freezeSim) {
+        world.setInput(0, {
+          crouch: keys.crouch,
+          aim: drag.active,
+          ang: drag.angle,
+          pwr: drag.power,
+          slot: activeSlot,
+        });
+
+        accumulator += elapsed;
+        while (accumulator >= DT_MS) {
+          world.step(mode === 'solo');
+          accumulator -= DT_MS;
+        }
+
+        const events = world.drainEvents();
+        applyGoldEvents(events);
+        const snap = world.getSnapshot(events);
+        renderState = snap;
+        if (events.length > 0) handleEventsForAudioAndVFX(events);
+        updateHud(snap);
+
+        if (mode === 'host' && (events.length > 0 || now - lastBroadcastMs >= SNAP_BROADCAST_INTERVAL_MS)) {
+          lastBroadcastMs = now;
+          net.send(snap);
+        }
+      }
+    }
+  } else if (mode === 'client') {
+    if (phase !== 'shop') sendClientInput(false);
+    renderState = buildInterpolatedState(now);
+  }
+
+  renderer.update(dt, renderState);
+  renderer.render(renderState, drag.active ? drag : null, localPlayerId());
+  requestAnimationFrame(frame);
+}
+
+requestAnimationFrame(frame);
+
+// --- Invariant Self-Check ---
+
+window.__runSelfCheck = () => {
+  // 1. All 12 arrow IDs exist in ARROWS.
+  const expectedIds = [
+    'default', 'poison', 'electro', 'balloon', 'axe', 'chainsaw',
+    'tnt', 'mace', 'vampire', 'magnet', 'shot', 'laser',
+  ];
+  for (const id of expectedIds) {
+    if (!ARROWS[id]) {
+      throw new Error(`Missing arrow definition: ${id}`);
+    }
+  }
+
+  // 2. Balance checks: default drains slowly (~10/s), 0.9s regen delay, ~10.5/s regen, heavy TNT drains fast to weak_shoot.
+  const stamWorld = new PhysicsWorld({
+    mode: 'pvp',
+    arenaIndex: 0,
+    loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT],
+    randomMode: false,
+  });
+  stamWorld.selectArrowSlot(0, 0);
+  for (let i = 0; i < 60; i++) {
+    stamWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 0 });
+    stamWorld.step(false);
+    stamWorld.drainEvents();
+  }
+  const stAfter1Sec = stamWorld.getSnapshot([]).p[0].st;
+  if (!(stAfter1Sec > 85 && stAfter1Sec < 94)) {
+    throw new Error(`Expected slow default stamina drain after 1s (~89.9), got ${stAfter1Sec}`);
+  }
+  // Release and verify 0.9s regen delay holds stamina steady before ~10.5/s recovery.
+  stamWorld.setInput(0, { crouch: false, aim: false, ang: -0.2, pwr: 0, slot: 0 });
+  for (let i = 0; i < 42; i++) { stamWorld.step(false); stamWorld.drainEvents(); }
+  const stDuringDelay = stamWorld.getSnapshot([]).p[0].st;
+  if (stDuringDelay > stAfter1Sec + 0.2) {
+    throw new Error(`Stamina regenerated too early during 0.9s delay (${stAfter1Sec} -> ${stDuringDelay})`);
+  }
+  for (let i = 0; i < 75; i++) { stamWorld.step(false); stamWorld.drainEvents(); }
+  const stAfterRegen = stamWorld.getSnapshot([]).p[0].st;
+  if (!(stAfterRegen > stDuringDelay + 6 && stAfterRegen < stDuringDelay + 16)) {
+    throw new Error(`Unexpected stamina regen rate (${stDuringDelay} -> ${stAfterRegen})`);
+  }
+
+  // Heavy TNT (slot 3 in DEFAULT_LOADOUT) drains fast and forces weak_shoot at 0.
+  const drainWorld = new PhysicsWorld({
+    mode: 'pvp',
+    arenaIndex: 0,
+    loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT],
+    randomMode: false,
+  });
+  drainWorld.selectArrowSlot(0, 3);
+  let prevSt = drainWorld.getSnapshot([]).p[0].st;
+  let drainedTicks = 0;
+  let sawWeakShoot = false;
+  for (let i = 0; i < 180; i++) {
+    drainWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 3 });
+    drainWorld.step(false);
+    const evs = drainWorld.drainEvents();
+    const curSt = drainWorld.getSnapshot([]).p[0].st;
+    if (curSt < prevSt) drainedTicks += 1;
+    prevSt = curSt;
+    if (evs.some((ev) => ev.e === 'weak_shoot')) {
+      sawWeakShoot = true;
+      break;
+    }
+  }
+  if (drainedTicks < 45 || drainedTicks > 90) {
+    throw new Error(`TNT full-draw drain out of expected fast range (ticks=${drainedTicks})`);
+  }
+  if (!sawWeakShoot) {
+    throw new Error('Continuous TNT aim did not trigger forced weak_shoot when stamina reached 0');
+  }
+
+  // 2b. Crouch lowers head height without horizontal walking drift, and pickups spawn at top & accelerate down.
+  const crouchWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  for (let i = 0; i < 40; i++) { crouchWorld.step(false); crouchWorld.drainEvents(); }
+  const standHead = crouchWorld.archers[0].parts.head.position;
+  const standX = standHead.x;
+  const standY = standHead.y;
+  for (let i = 0; i < 45; i++) {
+    crouchWorld.setInput(0, { crouch: true, aim: false, ang: 0, pwr: 0 });
+    crouchWorld.step(false);
+    crouchWorld.drainEvents();
+  }
+  const crouchHead = crouchWorld.archers[0].parts.head.position;
+  if (!(crouchHead.y > standY + 12)) {
+    throw new Error(`Crouch did not lower head enough (${standY} -> ${crouchHead.y})`);
+  }
+  if (Math.abs(crouchHead.x - standX) > 25) {
+    throw new Error(`Crouch caused unexpected horizontal drift (${standX} -> ${crouchHead.x})`);
+  }
+  crouchWorld.pickupTimer = 0;
+  crouchWorld.step(false);
+  const spawnedAp = crouchWorld.apples[0];
+  if (!spawnedAp || spawnedAp.y >= 0) {
+    throw new Error('Pickup did not spawn above top edge');
+  }
+  const vy0 = spawnedAp.vy;
+  for (let i = 0; i < 60; i++) { crouchWorld.step(false); crouchWorld.drainEvents(); }
+  if (crouchWorld.apples[0] && !(crouchWorld.apples[0].vy > vy0 + 25)) {
+    throw new Error('Falling pickup did not accelerate downward');
+  }
+
+  // 3. All 12 arrows can be fired and stepped without throwing or producing non-finite coordinates.
+  const fireIds = [
+    'balloon', 'tnt', 'chainsaw', 'laser', 'mace', 'axe',
+    'magnet', 'vampire', 'shot', 'electro', 'poison', 'default',
+  ];
+  const arrowWorld = new PhysicsWorld({
+    mode: 'pvp',
+    arenaIndex: 0,
+    loadouts: [fireIds.slice(0, 6), fireIds.slice(6, 12)],
+    randomMode: false,
+  });
+  for (let i = 0; i < fireIds.length; i++) {
+    const pid = i < 6 ? 0 : 1;
+    const slot = i % 6;
+    arrowWorld.selectArrowSlot(pid, slot);
+    arrowWorld.shoot(pid, pid === 0 ? -0.18 : Math.PI + 0.18, 0.78);
+    for (let s = 0; s < 12; s++) arrowWorld.step(false);
+    arrowWorld.drainEvents();
+  }
+  for (let s = 0; s < 90; s++) {
+    arrowWorld.step(false);
+    arrowWorld.drainEvents();
+  }
+  const checkSnap = arrowWorld.getSnapshot([]);
+  for (const p of checkSnap.p) {
+    for (const part of p.b) {
+      if (!Number.isFinite(part[0]) || !Number.isFinite(part[1]) || !Number.isFinite(part[2])) {
+        throw new Error('Non-finite ragdoll coordinate after firing all 12 arrows');
+      }
+    }
+  }
+  for (const ar of checkSnap.ar) {
+    if (!Number.isFinite(ar[1]) || !Number.isFinite(ar[2]) || !Number.isFinite(ar[3])) {
+      throw new Error(`Non-finite arrow coordinate for ${ar[4]}`);
+    }
+  }
+
+  // Helper checks.
+  const [wx, wy, wa] = bodyToWorldOffset({ position: { x: 100, y: 200 }, angle: Math.PI / 2 }, 10, 0, 0);
+  if (Math.abs(wx - 100) > 0.01 || Math.abs(wy - 210) > 0.01 || Math.abs(wa - Math.PI / 2) > 0.01) {
+    throw new Error('bodyToWorldOffset check failed');
+  }
+  if (!(arrowSpeedFromPower(1, 'default', false) > arrowSpeedFromPower(0.2, 'default', false))) {
+    throw new Error('arrowSpeedFromPower scaling check failed');
+  }
+
+  // 4. Snapshot JSON roundtrip preserves expected fields.
+  const parsed = JSON.parse(JSON.stringify(checkSnap));
+  if (!Array.isArray(parsed.p) || parsed.p.length !== 2 || !Array.isArray(parsed.p[0].b) || parsed.p[0].b.length !== 10) {
+    throw new Error('Snapshot JSON roundtrip shape check failed');
+  }
+
+  // 5. Recoil stability check: 8 full-power heavy shots on narrow_peaks must not slide archer off platform.
+  const recoilWorld = new PhysicsWorld({
+    mode: 'pvp',
+    arenaIndex: 4, // narrow_peaks
+    loadouts: [['tnt', 'axe', 'mace', 'default', 'default', 'default'], DEFAULT_LOADOUT],
+    randomMode: false,
+  });
+  for (let s = 0; s < 30; s++) { recoilWorld.step(false); recoilWorld.drainEvents(); }
+  const startRecX = recoilWorld.archers[0].parts.torso.position.x;
+  const heavySlots = [0, 1, 2, 0, 1, 2, 0, 1];
+  for (const sl of heavySlots) {
+    recoilWorld.archers[0].stamina = 100;
+    recoilWorld.selectArrowSlot(0, sl);
+    recoilWorld.shoot(0, -0.1, 1.0);
+    for (let s = 0; s < 20; s++) { recoilWorld.step(false); recoilWorld.drainEvents(); }
+  }
+  const endRecX = recoilWorld.archers[0].parts.torso.position.x;
+  if (!recoilWorld.archers[0].alive || Math.abs(endRecX - startRecX) >= 45) {
+    throw new Error(`Recoil pushed archer off narrow_peaks (${startRecX.toFixed(1)} -> ${endRecX.toFixed(1)}, alive=${recoilWorld.archers[0].alive})`);
+  }
+
+  // 6. Equipment & economy checks.
+  const eqWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  if (eqWorld.archers[0].helmet !== 0 || eqWorld.archers[1].helmet !== 0) {
+    throw new Error('Players should not spawn with free starting helmets');
+  }
+  eqWorld.setEquipment(0, { helmet: true, chestplate: true, chestplateHp: 60, boots: true, bracers: true, longbow: true });
+  const reduced = eqWorld._mitigateChestplate(eqWorld.archers[0], 30, 250, 410, true);
+  if (Math.abs(reduced - 18) > 0.1 || eqWorld.archers[0].chestplateHp !== 30) {
+    throw new Error(`Chestplate axe hit #1 mismatch (reduced=${reduced}, hp=${eqWorld.archers[0].chestplateHp})`);
+  }
+  eqWorld._mitigateChestplate(eqWorld.archers[0], 30, 250, 410, true);
+  if (eqWorld.archers[0].equipment.chestplate || eqWorld.archers[0].chestplateHp !== 0) {
+    throw new Error('Chestplate did not shatter after 2 axe hits');
+  }
+  const testEcon = createEconomyState('pvp');
+  if (testEcon.gold[0] !== 45 || !buyEquip(testEcon, 0, 'helmet').ok || testEcon.gold[0] !== 5) {
+    throw new Error('PvP 45G start / 40G helmet buy check failed');
+  }
+  eqWorld.archers[0].helmet = 1;
+  settleRoundEconomy(testEcon, 'pvp', { winnerId: 0, winReason: '爆头绝杀', archers: eqWorld.archers });
+  if (testEcon.gold[0] !== 75 || !testEcon.equip[0].helmet) {
+    throw new Error(`PvP winner settlement mismatch (gold=${testEcon.gold[0]}, helmet=${testEcon.equip[0].helmet})`);
+  }
+  if (testEcon.gold[1] !== 95 || testEcon.equip[1].helmet) {
+    throw new Error(`PvP loser #1 settlement mismatch (gold=${testEcon.gold[1]})`);
+  }
+  settleRoundEconomy(testEcon, 'pvp', { winnerId: 0, winReason: '击倒获胜', archers: eqWorld.archers });
+  if (testEcon.gold[1] !== 160) {
+    throw new Error(`PvP loss-streak #2 bonus mismatch (gold=${testEcon.gold[1]})`);
+  }
+
+  return {
+    ok: true,
+    arrows: expectedIds.length,
+    drainedTicks,
+    sawWeakShoot,
+    parts: parsed.p[0].b.length,
+    activeArrows: parsed.ar.length,
+    recoilDrift: Math.round(Math.abs(endRecX - startRecX) * 10) / 10,
+  };
+};

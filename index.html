@@ -1,1 +1,329 @@
-﻿<h1>Hello World</h1>
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>tbwebsite · 个人站点与网页小游戏</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e13;
+      --panel: #12171e;
+      --panel-hover: #1a212b;
+      --border: rgba(148, 163, 184, 0.2);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --blue: #38bdf8;
+      --red: #f87171;
+      --gold: #facc15;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background:
+        radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.12), transparent 36%),
+        radial-gradient(circle at 84% 20%, rgba(248, 113, 113, 0.09), transparent 34%),
+        linear-gradient(180deg, #161c24 0%, #0b0e13 100%);
+      color: var(--text);
+    }
+
+    .wrap {
+      width: min(1040px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 40px 0 64px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 44px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: 0.02em;
+    }
+
+    .brand-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--blue), var(--gold));
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.55);
+    }
+
+    .status {
+      font-size: 13px;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(18, 23, 30, 0.78);
+    }
+
+    .intro {
+      margin-bottom: 28px;
+    }
+
+    .intro h1 {
+      margin: 0 0 10px;
+      font-size: clamp(28px, 4.4vw, 44px);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+
+    .intro p {
+      margin: 0;
+      max-width: 620px;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1.65;
+    }
+
+    .hero-card {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr);
+      gap: 28px;
+      align-items: center;
+      text-decoration: none;
+      color: inherit;
+      padding: 28px;
+      border-radius: 24px;
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      background: linear-gradient(145deg, rgba(22, 28, 36, 0.94), rgba(14, 18, 24, 0.9));
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.56);
+      transition: transform 180ms ease, border-color 180ms ease, background 180ms ease;
+    }
+
+    .hero-card:hover {
+      transform: translateY(-3px);
+      border-color: rgba(56, 189, 248, 0.55);
+      background: linear-gradient(145deg, rgba(26, 33, 43, 0.96), rgba(16, 21, 28, 0.92));
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--blue);
+      margin-bottom: 12px;
+    }
+
+    .hero-card h2 {
+      margin: 0 0 12px;
+      font-size: clamp(24px, 3vw, 34px);
+      line-height: 1.2;
+    }
+
+    .hero-card p {
+      margin: 0 0 18px;
+      color: #cbd5e1;
+      font-size: 15px;
+      line-height: 1.7;
+    }
+
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 22px;
+    }
+
+    .tag {
+      font-size: 12px;
+      color: #e2e8f0;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: rgba(30, 36, 44, 0.92);
+      border: 1px solid var(--border);
+    }
+
+    .cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 20px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #0284c7, #38bdf8);
+      color: #04101c;
+      font-weight: 700;
+      font-size: 15px;
+      box-shadow: 0 10px 24px rgba(14, 165, 233, 0.28);
+    }
+
+    .art {
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      border-radius: 18px;
+      overflow: hidden;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      background: linear-gradient(180deg, #1e242c 0%, #12171e 60%, #0b0e13 100%);
+      display: grid;
+      place-items: center;
+    }
+
+    .art svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    footer {
+      margin-top: 32px;
+      color: var(--muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    @media (max-width: 780px) {
+      .wrap { padding-top: 28px; }
+      header { margin-bottom: 28px; }
+      .hero-card {
+        grid-template-columns: 1fr;
+        padding: 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>tbwebsite</span>
+      </div>
+      <span class="status">Static Web Playground</span>
+    </header>
+
+    <section class="intro">
+      <h1>纯前端小游戏与实验作品</h1>
+      <p>无需安装、无需构建，打开浏览器即可直接游玩。所有资源均采用静态文件与原生 Web API 实时生成。</p>
+    </section>
+
+    <a class="hero-card" href="./games/ragdoll-archers/index.html" aria-label="进入 Ragdoll Archers 物理射箭对决">
+      <div>
+        <div class="eyebrow">Featured Game · 即点即玩</div>
+        <h2>Ragdoll Archers · 极简冷石物理射箭</h2>
+        <p>白模胶囊布娃娃站立于深渊浮空石台，实时拉弓体力衰减与震颤、可击落金属头盔、弓身格挡弹箭。自由从 12 种特色箭矢中编组 6 格出战，体验单人无尽 Boss 波次与在线 BO5 房间码对决。</p>
+        <div class="tags">
+          <span class="tag">12 种整活箭矢</span>
+          <span class="tag">BO5 浮空石台</span>
+          <span class="tag">实时动态体力</span>
+          <span class="tag">PeerJS 房间码联机</span>
+        </div>
+        <span class="cta">开始游戏 <span aria-hidden="true">→</span></span>
+      </div>
+      <div class="art" aria-hidden="true">
+        <svg viewBox="0 0 420 260" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="coldSky" x1="0" y1="0" x2="0" y2="260" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#1e242c" />
+              <stop offset="60%" stop-color="#12171e" />
+              <stop offset="100%" stop-color="#0b0e13" />
+            </linearGradient>
+            <linearGradient id="stoneTop" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#64748b" />
+              <stop offset="100%" stop-color="#2b3440" />
+            </linearGradient>
+          </defs>
+          <rect width="420" height="260" fill="url(#coldSky)" />
+          <!-- Distant low-contrast pillars -->
+          <rect x="34" y="96" width="44" height="164" fill="#141a23" />
+          <rect x="176" y="72" width="68" height="188" fill="#10151c" />
+          <rect x="330" y="108" width="52" height="152" fill="#141a23" />
+          <!-- Floating Left Stone Slab -->
+          <polygon points="36,196 146,196 130,236 86,246 48,228" fill="#151b23" />
+          <rect x="34" y="182" width="114" height="20" rx="4" fill="url(#stoneTop)" stroke="#0f141b" stroke-width="2" />
+          <line x1="40" y1="184" x2="142" y2="184" stroke="#cbd5e1" stroke-opacity="0.4" stroke-width="2" />
+          <!-- Floating Right Stone Slab -->
+          <polygon points="274,186 384,186 368,228 326,238 288,222" fill="#151b23" />
+          <rect x="272" y="172" width="114" height="20" rx="4" fill="url(#stoneTop)" stroke="#0f141b" stroke-width="2" />
+          <line x1="278" y1="174" x2="380" y2="174" stroke="#cbd5e1" stroke-opacity="0.4" stroke-width="2" />
+          <!-- Floating Gold Apple -->
+          <circle cx="210" cy="64" r="18" fill="#facc15" fill-opacity="0.18" />
+          <circle cx="210" cy="64" r="10.5" fill="#facc15" stroke="#0f141b" stroke-width="1.5" />
+          <path d="M210 53 C214 47 219 46 221 48 C218 52 214 54 210 53Z" fill="#4ade80" />
+          <!-- Trajectory Dots -->
+          <path d="M126 122 Q208 62 292 110" stroke="#38bdf8" stroke-opacity="0.5" stroke-width="2" stroke-dasharray="3 7" stroke-linecap="round" />
+          <!-- P1 White Capsule Ragdoll (Blue Scarf + Steel Helmet) -->
+          <g>
+            <!-- Scarf -->
+            <path d="M82 114 Q68 118 56 112 Q46 110 38 116" stroke="#38bdf8" stroke-width="4.5" stroke-linecap="round" />
+            <!-- Limbs -->
+            <g stroke-linecap="round" stroke-linejoin="round">
+              <line x1="92" y1="126" x2="90" y2="154" stroke="#1e293b" stroke-width="15" />
+              <line x1="92" y1="126" x2="90" y2="154" stroke="#f1f5f9" stroke-width="10" />
+              <line x1="90" y1="154" x2="78" y2="180" stroke="#1e293b" stroke-width="11" />
+              <line x1="90" y1="154" x2="78" y2="180" stroke="#cbd5e1" stroke-width="7" />
+              <line x1="90" y1="154" x2="104" y2="180" stroke="#1e293b" stroke-width="11" />
+              <line x1="90" y1="154" x2="104" y2="180" stroke="#f1f5f9" stroke-width="7" />
+              <line x1="92" y1="128" x2="114" y2="122" stroke="#1e293b" stroke-width="10" />
+              <line x1="92" y1="128" x2="114" y2="122" stroke="#f1f5f9" stroke-width="6" />
+            </g>
+            <!-- Head -->
+            <circle cx="92" cy="112" r="11" fill="#f1f5f9" stroke="#1e293b" stroke-width="2.5" />
+            <rect x="81" y="106" width="22" height="4" fill="#38bdf8" />
+            <circle cx="96" cy="113" r="1.8" fill="#0f172a" />
+            <!-- Helmet -->
+            <path d="M80 110 A12 12 0 0 1 104 110 Z" fill="#94a3b8" stroke="#0f172a" stroke-width="1.8" />
+            <!-- Bow -->
+            <path d="M114 98 Q130 118 111 138" stroke="#e2e8f0" stroke-width="3" fill="none" stroke-linecap="round" />
+            <line x1="114" y1="98" x2="98" y2="120" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="111" y1="138" x2="98" y2="120" stroke="#cbd5e1" stroke-width="1.4" />
+          </g>
+          <!-- P2 White Capsule Ragdoll (Red Scarf + Steel Helmet) -->
+          <g>
+            <path d="M338 104 Q352 108 364 102 Q374 100 382 106" stroke="#f87171" stroke-width="4.5" stroke-linecap="round" />
+            <g stroke-linecap="round" stroke-linejoin="round">
+              <line x1="328" y1="116" x2="330" y2="144" stroke="#1e293b" stroke-width="15" />
+              <line x1="328" y1="116" x2="330" y2="144" stroke="#f1f5f9" stroke-width="10" />
+              <line x1="330" y1="144" x2="318" y2="170" stroke="#1e293b" stroke-width="11" />
+              <line x1="330" y1="144" x2="318" y2="170" stroke="#cbd5e1" stroke-width="7" />
+              <line x1="330" y1="144" x2="342" y2="170" stroke="#1e293b" stroke-width="11" />
+              <line x1="330" y1="144" x2="342" y2="170" stroke="#f1f5f9" stroke-width="7" />
+              <line x1="328" y1="118" x2="306" y2="112" stroke="#1e293b" stroke-width="10" />
+              <line x1="328" y1="118" x2="306" y2="112" stroke="#f1f5f9" stroke-width="6" />
+            </g>
+            <circle cx="328" cy="102" r="11" fill="#f1f5f9" stroke="#1e293b" stroke-width="2.5" />
+            <rect x="317" y="96" width="22" height="4" fill="#f87171" />
+            <circle cx="324" cy="103" r="1.8" fill="#0f172a" />
+            <path d="M316 100 A12 12 0 0 1 340 100 Z" fill="#94a3b8" stroke="#0f172a" stroke-width="1.8" />
+            <path d="M306 88 Q290 108 309 128" stroke="#e2e8f0" stroke-width="3" fill="none" stroke-linecap="round" />
+            <line x1="306" y1="88" x2="322" y2="110" stroke="#cbd5e1" stroke-width="1.4" />
+            <line x1="309" y1="128" x2="322" y2="110" stroke="#cbd5e1" stroke-width="1.4" />
+          </g>
+          <!-- Flying Balloon / Electro Highlight Arrow -->
+          <g transform="translate(212 104) rotate(-10)">
+            <line x1="-22" y1="0" x2="18" y2="0" stroke="#e0f2fe" stroke-width="2.6" stroke-linecap="round" />
+            <polygon points="24,0 13,-4.5 15,0 13,4.5" fill="#38bdf8" />
+            <line x1="-20" y1="0" x2="-27" y2="-4.5" stroke="#38bdf8" stroke-width="2" />
+            <line x1="-20" y1="0" x2="-27" y2="4.5" stroke="#38bdf8" stroke-width="2" />
+          </g>
+        </svg>
+      </div>
+    </a>
+
+    <footer>
+      <span>纯前端静态架构 · 可直接部署至 Cloudflare Workers Static Assets</span>
+      <span>HTML5 · Canvas 2D · Matter.js · PeerJS · Web Audio</span>
+    </footer>
+  </main>
+</body>
+</html>
