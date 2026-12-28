@@ -4,7 +4,16 @@
 import {
   WORLD_W,
   WORLD_H,
+  FIXED_DT,
   DT_MS,
+  BASE_PULL_RATE,
+  MIN_DRAW,
+  NOCK_COOLDOWN,
+  CANCEL_STAMINA_COST,
+  RAPID_WINDOW,
+  RAPID_MAX_STACK,
+  STAMINA_REGEN_DELAY,
+  STAMINA_REGEN_RATE,
   GRAVITY_Y,
   GRAVITY_SCALE,
   ARROW_AIR_FRICTION,
@@ -46,7 +55,7 @@ const DEFLECTABLE_ARROWS = new Set([
 
 const HELMET_SHATTER_ARROWS = new Set(['axe', 'mace']);
 
-const SHOT_OFFSETS = [-0.21, -0.105, 0, 0.105, 0.21];
+const SHOT_OFFSETS = [-0.14, 0, 0.14];
 
 const LASER_BEAM_LEN = 92;
 const LASER_SPIN_SPEED = 9;
@@ -76,8 +85,6 @@ const ELECTRO_DURATION = 1.2;
 const ELECTRO_STUN = 0.45;
 const ELECTRO_STAMINA_DRAIN = 12;
 
-const STAMINA_REGEN_DELAY = 0.9;
-const STAMINA_REGEN_RATE = 10.5;
 const PICKUP_WORLD_GRAVITY = GRAVITY_Y * GRAVITY_SCALE * DT_MS * DT_MS * 3600;
 const PICKUP_RADIUS = 16;
 
@@ -117,10 +124,11 @@ function getArrowDef(id) {
   if (ARROWS && ARROWS.default) return ARROWS.default;
   return {
     id: 'default',
-    baseDamage: 22,
-    staminaRate: 0.85,
-    weight: 0.9,
-    speedMult: 1.04,
+    baseDamage: 26,
+    shotCost: 5.5,
+    holdMult: 0.45,
+    weight: 0.85,
+    speedMult: 1.05,
     stick: true,
   };
 }
@@ -363,6 +371,7 @@ export class PhysicsWorld {
 
     this.events = [];
     this.nextArrowId = 1;
+    this.nextVolleyId = 1;
     this.nextPickupId = 1;
     this.nextHelmetId = 1;
     this.nextBalloonId = 1;
@@ -631,6 +640,14 @@ export class PhysicsWorld {
     }
     Composite.add(this.engine.world, [...bodyList, ...constraints]);
 
+    const stats = {
+      maxHp: opts.stats?.maxHp ?? opts.maxHp ?? MAX_HP,
+      maxStamina: opts.stats?.maxStamina ?? MAX_STAMINA,
+      staminaRegenRate: opts.stats?.staminaRegenRate ?? STAMINA_REGEN_RATE,
+      pullRate: opts.stats?.pullRate ?? BASE_PULL_RATE,
+      damageMult: opts.stats?.damageMult ?? 1.0,
+    };
+
     return {
       id,
       group,
@@ -640,12 +657,19 @@ export class PhysicsWorld {
       parts,
       bodyList,
       totalMass,
-      hp: maxHp,
-      maxHp,
-      stamina: MAX_STAMINA,
-      maxStamina: MAX_STAMINA,
+      stats,
+      hp: stats.maxHp,
+      maxHp: stats.maxHp,
+      stamina: stats.maxStamina,
+      maxStamina: stats.maxStamina,
       staminaRegenDelay: 0,
       exhaustedLock: 0,
+      nockCooldown: 0,
+      rapidStack: 0,
+      sinceLastShot: 99,
+      rapidDecayTimer: 0,
+      lastVolleyId: 0,
+      lastVolleyTime: -99,
       tremor: 0,
       helmet,
       equipment,
@@ -664,6 +688,7 @@ export class PhysicsWorld {
       arrowType: normalizeArrowId(opts.arrowType),
       aiming: false,
       aimAngle: facing === 1 ? 0.08 : Math.PI - 0.08,
+      draw: 0,
       power: 0,
     };
   }
@@ -739,21 +764,63 @@ export class PhysicsWorld {
     return true;
   }
 
-  shoot(pid, angle, power, forceWeak = false) {
+  shoot(pid, angle, forceWeak = false) {
     const a = this.archers[pid];
     if (!a || !a.alive || this.winner !== -1) return false;
-    if (!forceWeak && a.exhaustedLock > 0) return false;
+    if (!forceWeak && (a.exhaustedLock > 0 || a.nockCooldown > 0)) return false;
+
+    const actualDraw = clamp(a.draw, 0, 1);
+
+    // Layer 3: Below minimum draw threshold -> cancel release (no shot, small anti-spam cost).
+    if (!forceWeak && actualDraw < MIN_DRAW) {
+      a.aiming = false;
+      a.draw = 0;
+      a.power = 0;
+      if (this.inputs[pid]) this.inputs[pid].aim = false;
+      a.stamina = Math.max(0, a.stamina - CANCEL_STAMINA_COST);
+      a.staminaRegenDelay = STAMINA_REGEN_DELAY;
+      this.events.push({
+        e: 'draw_cancel',
+        p: pid,
+        x: Math.round(a.parts.torso.position.x),
+        y: Math.round(a.parts.torso.position.y),
+      });
+      return false;
+    }
 
     const arrowType = normalizeArrowId(a.arrowType);
     const arrowDef = getArrowDef(arrowType);
-    const pwr = forceWeak ? 0.1 : clamp(Number(power) || 0, 0.08, 1);
+    const nextRapidStack = a.sinceLastShot < RAPID_WINDOW
+      ? Math.min(RAPID_MAX_STACK, a.rapidStack + 1)
+      : a.rapidStack;
+    const bracerCostMult = a.equipment.bracers ? 0.85 : 1;
+    const finalShotCost =
+      (arrowDef.shotCost ?? 5.5) *
+      (1 + 0.35 * Math.min(RAPID_MAX_STACK, nextRapidStack)) *
+      bracerCostMult;
+
+    let isWeak = Boolean(forceWeak);
+    if (!isWeak && a.stamina < finalShotCost * 0.35) {
+      isWeak = true;
+      a.exhaustedLock = 0.45;
+    }
+
+    a.stamina = isWeak ? 0 : Math.max(0, a.stamina - finalShotCost);
+    a.staminaRegenDelay = STAMINA_REGEN_DELAY;
+    a.nockCooldown = NOCK_COOLDOWN;
+    a.rapidStack = nextRapidStack;
+    a.sinceLastShot = 0;
+    a.rapidDecayTimer = 0;
+
     const ang = Number.isFinite(angle) ? angle : a.aimAngle;
-    const speed = arrowSpeedFromPower(pwr, arrowType, forceWeak) * (!forceWeak && a.equipment.longbow ? 1.08 : 1);
+    const speed = arrowSpeedFromPower(actualDraw, arrowType, isWeak) * (!isWeak && a.equipment.longbow ? 1.08 : 1);
 
     a.facing = Math.cos(ang) >= 0 ? 1 : -1;
     a.aimAngle = ang;
     a.aiming = false;
+    a.draw = 0;
     a.power = 0;
+    if (this.inputs[pid]) this.inputs[pid].aim = false;
 
     const shoulder = this._shoulderPos(a);
     const muzzleDist = 36 * a.scale;
@@ -761,18 +828,32 @@ export class PhysicsWorld {
     const originY = shoulder.y + Math.sin(ang) * muzzleDist;
 
     if (arrowType === 'shot') {
+      const volleyId = this.nextVolleyId++;
       for (const off of SHOT_OFFSETS) {
-        const sMult = 0.94 + Math.random() * 0.09;
-        this._spawnArrow(a, originX, originY, ang + off, speed * sMult, arrowType, forceWeak);
+        const isMain = off === 0;
+        const sMult = isMain ? 1.0 : 0.97 + Math.random() * 0.05;
+        this._spawnArrow(a, originX, originY, ang + off, speed * sMult, arrowType, isWeak, {
+          draw: actualDraw,
+          baseDamage: isMain ? (arrowDef.mainDamage ?? 12) : (arrowDef.subDamage ?? 6),
+          kbMult: isMain ? 0.55 : 0.30,
+          visualScale: isMain ? 1.0 : 0.78,
+          volleyId,
+        });
       }
     } else {
-      this._spawnArrow(a, originX, originY, ang, speed, arrowType, forceWeak);
+      this._spawnArrow(a, originX, originY, ang, speed, arrowType, isWeak, {
+        draw: actualDraw,
+        baseDamage: arrowDef.baseDamage,
+        kbMult: null,
+        visualScale: 1.0,
+        volleyId: 0,
+      });
     }
 
     // Punchy lean-back rotational kick with minimal translational recoil so feet never slide off platforms.
     const weight = arrowDef.weight || 1;
     const mScale = a.scale * a.scale;
-    const recoilMag = 0.0025 * weight * (forceWeak ? 0.35 : 0.45 + 0.7 * pwr) * mScale;
+    const recoilMag = 0.0025 * weight * (isWeak ? 0.35 : 0.45 + 0.7 * actualDraw) * mScale;
     this.M.Body.applyForce(a.parts.torso, a.parts.torso.position, {
       x: -Math.cos(ang) * recoilMag,
       y: -Math.sin(ang) * recoilMag,
@@ -782,7 +863,7 @@ export class PhysicsWorld {
       y: -Math.sin(ang) * recoilMag * 0.45,
     });
     const dir = Math.cos(ang) >= 0 ? 1 : -1;
-    const kickBase = (forceWeak ? 0.3 : 0.45 + 0.7 * pwr) * clamp(weight, 0.7, 2.0);
+    const kickBase = (isWeak ? 0.3 : 0.45 + 0.7 * actualDraw) * clamp(weight, 0.7, 2.0);
     this.M.Body.setAngularVelocity(
       a.parts.torso,
       clamp(a.parts.torso.angularVelocity - dir * 0.095 * kickBase, -MAX_ANGULAR_VEL, MAX_ANGULAR_VEL)
@@ -796,7 +877,7 @@ export class PhysicsWorld {
       clamp(a.parts.lowerArmF.angularVelocity - dir * 0.22 * kickBase, -MAX_ANGULAR_VEL, MAX_ANGULAR_VEL)
     );
 
-    if (forceWeak) {
+    if (isWeak) {
       this.events.push({
         e: 'weak_shoot',
         p: pid,
@@ -852,10 +933,11 @@ export class PhysicsWorld {
     };
   }
 
-  _spawnArrow(owner, x, y, angle, speed, type, weak = false) {
+  _spawnArrow(owner, x, y, angle, speed, type, weak = false, meta = {}) {
     const arrowDef = getArrowDef(type);
+    const visualScale = meta.visualScale ?? 1;
     const density = 0.0013 * clamp(arrowDef.weight || 1, 0.65, 2.0);
-    const w = type === 'mace' ? 36 : type === 'axe' ? 40 : type === 'shot' ? 32 : 48;
+    const w = type === 'mace' ? 36 : type === 'axe' ? 40 : type === 'shot' ? Math.round(32 * visualScale) : 48;
     const h = type === 'mace' ? 12 : type === 'axe' ? 10 : 5;
     const body = this.M.Bodies.rectangle(x, y, w, h, {
       collisionFilter: { group: owner.group },
@@ -875,6 +957,12 @@ export class PhysicsWorld {
       ownerId: owner.id,
       type,
       weak,
+      draw: clamp(meta.draw ?? 0, 0, 1),
+      baseDamage: meta.baseDamage ?? arrowDef.baseDamage,
+      ownerDamageMult: owner.stats.damageMult,
+      kbMult: meta.kbMult ?? null,
+      visualScale,
+      volleyId: meta.volleyId ?? 0,
       body,
       prevX: x,
       prevY: y,
@@ -937,30 +1025,46 @@ export class PhysicsWorld {
     a.stunTimer = Math.max(0, a.stunTimer - dt);
     a.burnTimer = Math.max(0, a.burnTimer - dt);
     a.exhaustedLock = Math.max(0, a.exhaustedLock - dt);
+    a.nockCooldown = Math.max(0, a.nockCooldown - dt);
     a.staminaRegenDelay = Math.max(0, a.staminaRegenDelay - dt);
     a.hitKnockbackTimer = Math.max(0, a.hitKnockbackTimer - dt);
+    a.sinceLastShot += dt;
+
+    if (a.rapidStack > 0) {
+      a.rapidDecayTimer += dt;
+      while (a.rapidDecayTimer >= RAPID_WINDOW && a.rapidStack > 0) {
+        a.rapidDecayTimer -= RAPID_WINDOW;
+        a.rapidStack -= 1;
+      }
+      if (a.rapidStack === 0) a.rapidDecayTimer = 0;
+    }
 
     if (!a.alive) {
       a.aiming = false;
       a.crouching = false;
+      a.draw = 0;
       a.power = 0;
+      a.nockCooldown = 0;
+      a.rapidStack = 0;
       a.tremor = 0;
       return;
     }
 
     a.crouching = this.winner === -1 && Boolean(inp.crouch) && Math.abs(wrapAngle(a.parts.torso.angle)) <= 0.85;
 
-    // Real-time continuous stamina drain while aiming (default full draw lasts ~3.27s).
-    const wantsAim = this.winner === -1 && inp.aim && a.exhaustedLock <= 0;
+    // Layer 1 & 2: Time-gated draw progress + gentle hold drain.
+    const wantsAim = this.winner === -1 && inp.aim && a.exhaustedLock <= 0 && a.nockCooldown <= 0;
     if (wantsAim) {
+      const targetDraw = clamp(inp.pwr, 0, 1);
       a.aiming = true;
-      a.power = clamp(inp.pwr, 0, 1);
+      a.draw = Math.min(targetDraw, a.draw + a.stats.pullRate * dt);
+      a.power = a.draw;
       a.facing = Math.cos(inp.ang) >= 0 ? 1 : -1;
 
       const arrowDef = getArrowDef(a.arrowType);
-      const bracerDrainMult = a.equipment.bracers ? 0.85 : 1;
-      const drain = (11 + 25 * a.power) * (arrowDef.staminaRate || 1) * bracerDrainMult * dt;
-      a.stamina = Math.max(0, a.stamina - drain);
+      const bracerMult = a.equipment.bracers ? 0.85 : 1;
+      const holdDrain = (3.5 + 11.5 * Math.pow(a.draw, 1.5)) * (arrowDef.holdMult ?? 1) * bracerMult;
+      a.stamina = Math.max(0, a.stamina - holdDrain * dt);
       a.staminaRegenDelay = STAMINA_REGEN_DELAY;
 
       if (a.stamina < 22) {
@@ -976,21 +1080,22 @@ export class PhysicsWorld {
         a.aimAngle = inp.ang;
       }
 
-      // Forced weak release when stamina hits 0!
+      // Forced weak release when stamina hits 0.
       if (a.stamina <= 0) {
         a.stamina = 0;
         a.exhaustedLock = 0.45;
         a.tremor = 1;
         this.inputs[a.id].aim = false;
-        this.shoot(a.id, a.aimAngle, 0.1, true);
+        this.shoot(a.id, a.aimAngle, true);
       }
     } else {
       a.aiming = false;
+      a.draw = 0;
       a.power = 0;
       a.tremor = a.stamina < 22 ? clamp((22 - a.stamina) / 22, 0, 1) : 0;
       if (a.staminaRegenDelay <= 0) {
         const bracerRegenMult = a.equipment.bracers ? 1.25 : 1;
-        a.stamina = Math.min(a.maxStamina, a.stamina + STAMINA_REGEN_RATE * bracerRegenMult * dt);
+        a.stamina = Math.min(a.stats.maxStamina, a.stamina + a.stats.staminaRegenRate * bracerRegenMult * dt);
       }
     }
 
@@ -1365,8 +1470,9 @@ export class PhysicsWorld {
       const isTorso = part === 'torso';
 
       const zoneMult = isHead ? 2.5 : isTorso ? 1.0 : 0.6;
-      const speedRatio = clamp(0.68 + speed / 26, 0.65, 1.22);
-      let dmg = arrowDef.baseDamage * zoneMult * speedRatio;
+      const d = clamp(arrow.draw ?? 0, 0, 1);
+      const dmgScale = 0.28 + 0.72 * Math.pow(d, 1.6);
+      let dmg = (arrow.baseDamage ?? arrowDef.baseDamage) * dmgScale * zoneMult * (arrow.ownerDamageMult ?? 1);
       if (arrow.weak) dmg *= 0.45;
 
       // Helmet protection check on headshot
@@ -1412,15 +1518,26 @@ export class PhysicsWorld {
       // Disable standing soft-anchor for 0.9s so knockback can cleanly ring-out enemies
       target.hitKnockbackTimer = Math.max(target.hitKnockbackTimer, 0.9);
 
-      // Knockback impulse
+      // Knockback impulse (nonlinear draw scaling + same-volley multi-hit decay)
+      const kbScale = 0.22 + 0.78 * Math.pow(d, 1.5);
+      let volleyKbMult = 1;
+      if (arrow.volleyId > 0) {
+        if (target.lastVolleyId === arrow.volleyId && this.time - target.lastVolleyTime <= 0.1) {
+          volleyKbMult = 0.5;
+        } else {
+          target.lastVolleyId = arrow.volleyId;
+          target.lastVolleyTime = this.time;
+        }
+      }
       let knockScale = isHead ? 0.011 : isTorso ? 0.0085 : 0.006;
       if (arrow.type === 'mace') knockScale *= 2.05;
       else if (arrow.type === 'axe') knockScale *= 1.55;
-      else if (arrow.type === 'shot') knockScale *= 0.65;
+      else if (arrow.type === 'shot') knockScale *= (arrow.kbMult ?? 0.55);
       if (hadChestplate && !isArmorBreaker) knockScale *= 0.55;
+      knockScale *= kbScale * volleyKbMult;
 
       const bootKb = target.equipment.boots ? 0.55 : 1;
-      const kbY = arrow.type === 'mace' ? -0.022 : -0.012;
+      const kbY = (arrow.type === 'mace' ? -0.022 : -0.012) * kbScale * volleyKbMult;
       this.M.Body.applyForce(other, { x: hitX, y: hitY }, {
         x: vx * knockScale * bootKb,
         y: (vy * knockScale + kbY) * bootKb,
@@ -1478,8 +1595,8 @@ export class PhysicsWorld {
         const owner = this.archers[arrow.ownerId];
         if (owner && owner.alive && dealt > 0) {
           const rawHeal = Math.min(25, dealt * 0.65);
-          const heal = Math.min(owner.maxHp - owner.hp, rawHeal);
-          owner.hp = Math.min(owner.maxHp, Math.round((owner.hp + rawHeal) * 10) / 10);
+          const heal = Math.min(owner.stats.maxHp - owner.hp, rawHeal);
+          owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + rawHeal) * 10) / 10);
           this.events.push({
             e: 'vampire_drain',
             p: owner.id,
@@ -1553,6 +1670,7 @@ export class PhysicsWorld {
       localX: local.localX,
       localY: local.localY,
       localAngle: local.localAngle,
+      visualScale: arrow.visualScale ?? 1,
       fuseElapsed: 0,
       fuseRatio: 0,
       tntTickAcc: 0,
@@ -2206,15 +2324,15 @@ export class PhysicsWorld {
           const owner = this.archers[arrow.ownerId];
           if (owner && owner.alive) {
             if (ap.type === 'red_apple') {
-              owner.hp = Math.min(owner.maxHp, Math.round((owner.hp + 30) * 10) / 10);
+              owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
             } else if (ap.type === 'green_apple') {
-              owner.stamina = Math.min(owner.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
+              owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
             } else if (ap.type === 'gold_apple') {
-              owner.hp = Math.min(owner.maxHp, Math.round((owner.hp + 30) * 10) / 10);
-              owner.stamina = Math.min(owner.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
+              owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
+              owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
             } else if (ap.type === 'wing_apple') {
-              owner.hp = Math.min(owner.maxHp, Math.round((owner.hp + 60) * 10) / 10);
-              owner.stamina = owner.maxStamina;
+              owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 60) * 10) / 10);
+              owner.stamina = owner.stats.maxStamina;
               owner.exhaustedLock = 0;
             }
           }
@@ -2295,7 +2413,11 @@ export class PhysicsWorld {
     }
 
     const restFloor = me.arrowType === 'default' ? 24 : 45;
-    if (me.exhaustedLock > 0 || (ai.phase === 'think' && me.stamina < restFloor)) {
+    if (me.exhaustedLock > 0 || me.nockCooldown > 0 || (ai.phase === 'think' && me.stamina < restFloor)) {
+      if (ai.phase === 'draw' && me.exhaustedLock > 0) {
+        ai.phase = 'think';
+        ai.timer = 0.65;
+      }
       this.setInput(1, { crouch, aim: false, ang: ai.aimAngle, pwr: 0 });
       return;
     }
@@ -2305,7 +2427,7 @@ export class PhysicsWorld {
       this.setInput(1, { crouch, aim: false, ang: ai.aimAngle, pwr: 0 });
       if (ai.timer <= 0) {
         let target = null;
-        if (me.hp < me.maxHp * 0.55) {
+        if (me.hp < me.stats.maxHp * 0.55) {
           const healAp = this.apples.find((a) => a.type !== 'bomb' && a.y > 0 && a.y < 520);
           if (healAp && Math.random() < 0.42) {
             target = { x: healAp.x, y: healAp.y };
@@ -2323,7 +2445,7 @@ export class PhysicsWorld {
         const dx = target.x - s.x;
         const dy = target.y - s.y;
         const dist = Math.abs(dx);
-        const power = clamp(0.46 + dist / 1450 + (Math.random() - 0.5) * 0.12, 0.4, 0.95);
+        const power = clamp(0.65 + (dist - 480) / 1600 + (Math.random() - 0.5) * 0.14, 0.65, 0.95);
         const spd = arrowSpeedFromPower(power, me.arrowType, false) * (me.equipment.longbow ? 1.08 : 1);
         const flightTicks = dist / Math.max(6, spd * 0.88);
         const gDrop = 0.5 * GRAVITY_Y * GRAVITY_SCALE * DT_MS * DT_MS * flightTicks * flightTicks;
@@ -2331,15 +2453,16 @@ export class PhysicsWorld {
 
         ai.aimAngle = Math.atan2(dy - gDrop * 0.82, dx) + (Math.random() - 0.5) * accuracySpread;
         ai.targetPower = power;
-        ai.drawPower = 0.08;
         ai.phase = 'draw';
       }
     } else {
-      ai.drawPower = Math.min(ai.targetPower, ai.drawPower + dt * (me.isBoss ? 0.98 : 0.85));
-      this.setInput(1, { crouch, aim: true, ang: ai.aimAngle, pwr: ai.drawPower });
+      // Feed targetDraw; real me.draw ramps strictly via me.stats.pullRate.
+      this.setInput(1, { crouch, aim: true, ang: ai.aimAngle, pwr: ai.targetPower });
+      const arrowDef = getArrowDef(me.arrowType);
+      const estCost = (arrowDef.shotCost ?? 5.5) * (1 + 0.35 * Math.min(RAPID_MAX_STACK, me.rapidStack));
 
-      if (ai.drawPower >= ai.targetPower - 0.01 || me.stamina < 18) {
-        this.shoot(1, me.aimAngle, ai.drawPower, false);
+      if (me.draw >= ai.targetPower - 0.01 || (me.draw >= MIN_DRAW && me.stamina < estCost * 0.55)) {
+        this.shoot(1, me.aimAngle, false);
         ai.phase = 'think';
         ai.timer = me.isBoss
           ? 0.52 + Math.random() * 0.45
@@ -2380,7 +2503,7 @@ export class PhysicsWorld {
   }
 
   step(useAI = false) {
-    const realDt = DT_MS / 1000;
+    const realDt = FIXED_DT;
     this.tick += 1;
 
     // Hitstop freeze: decrement with real DT while skipping Matter.Engine.update
@@ -2389,7 +2512,7 @@ export class PhysicsWorld {
       return;
     }
 
-    // Slow-Mo time dilation: engine steps at DT_MS * 0.25 during slow-mo!
+    // Slow-Mo time dilation: engine steps at FIXED_DT * 0.25 during slow-mo.
     if (this.slowMoTimer > 0) {
       this.slowMoTimer = Math.max(0, this.slowMoTimer - realDt);
       this.slowMoFactor = this.slowMoTimer > 0 ? 0.25 : 1;
@@ -2397,8 +2520,8 @@ export class PhysicsWorld {
       this.slowMoFactor = 1;
     }
 
-    const simMs = DT_MS * this.slowMoFactor;
-    const dt = simMs / 1000;
+    const simMs = FIXED_DT * 1000 * this.slowMoFactor;
+    const dt = FIXED_DT * this.slowMoFactor;
     this.time += dt;
 
     if (useAI) this._updateAI(dt);
@@ -2489,14 +2612,16 @@ export class PhysicsWorld {
       sl: r2(this.slowMoFactor),
       p: this.archers.map((a) => ({
         hp: r1(a.hp),
-        mh: r1(a.maxHp),
+        mh: r1(a.stats.maxHp),
         st: r1(a.stamina),
-        ms: r1(a.maxStamina),
+        ms: r1(a.stats.maxStamina),
         al: a.alive ? 1 : 0,
         f: a.facing,
         am: a.aiming ? 1 : 0,
         ag: r2(a.aimAngle),
-        pw: r2(a.power),
+        pw: r2(a.draw),
+        rs: a.rapidStack,
+        nc: a.nockCooldown > 0 ? 1 : 0,
         at: a.arrowType,
         hl: a.helmet,
         gd: Math.floor(a.gold || 0),
@@ -2530,10 +2655,11 @@ export class PhysicsWorld {
         arrow.type,
         arrow.ownerId,
         r2(arrow.spin),
+        r2(arrow.visualScale || 1),
       ]),
       sa: this.stuckArrows.map((s) => {
         const [wx, wy, wa] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
-        return [s.id, r1(wx), r1(wy), r2(wa), s.type, r2(s.fuseRatio), r2(s.activeTimer)];
+        return [s.id, r1(wx), r1(wy), r2(wa), s.type, r2(s.fuseRatio), r2(s.activeTimer), r2(s.visualScale || 1)];
       }),
       hl: this.droppedHelmets.map((h) => [
         h.id,

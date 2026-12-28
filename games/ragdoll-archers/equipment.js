@@ -65,7 +65,7 @@ export const EQUIPMENT = {
     price: 60,
     color: '#38bdf8',
     accent: '#7dd3fc',
-    statsText: '回蓝速度+25% · 拉弓耗蓝-15%',
+    statsText: '回蓝速度+25% · 持弓与放箭耗蓝-15%',
     desc: '轻盈能量护腕，显著拉长拉弓博弈续航',
   },
   longbow: {

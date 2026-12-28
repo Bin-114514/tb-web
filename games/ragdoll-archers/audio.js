@@ -128,6 +128,13 @@ export class SoundFX {
     this._noise('bandpass', 720, 380, 0.1, 0.045, 0, 1.8);
   }
 
+  playDrawCancel() {
+    if (!this._ready()) return;
+    this.lastDrawStep = -1;
+    this._tone('sine', 190, 125, 0.08, 0.045, 0, 0.008);
+    this._noise('lowpass', 620, 320, 0.06, 0.025, 0, 1.2);
+  }
+
   playShoot(arrowId = 'default') {
     if (!this._ready()) return;
     this.lastDrawStep = -1;

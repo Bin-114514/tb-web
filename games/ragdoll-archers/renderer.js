@@ -5,6 +5,7 @@ import {
   WORLD_W,
   WORLD_H,
   DT_MS,
+  MIN_DRAW,
   GRAVITY_Y,
   GRAVITY_SCALE,
   ARROW_AIR_FRICTION,
@@ -1112,7 +1113,8 @@ export class GameRenderer {
       targetY = WORLD_H * 0.5 * 0.65 + this.focusPoint.y * 0.35;
     } else if (dragInfo && dragInfo.active) {
       const ang = dragInfo.angle ?? dragInfo.ang ?? 0;
-      const pwr = dragInfo.power ?? dragInfo.pwr ?? 0;
+      const pid = typeof dragInfo.playerId === 'number' ? dragInfo.playerId : localPlayerId;
+      const pwr = clamp(state?.p?.[pid]?.pw ?? 0, 0, 1);
       targetX += Math.cos(ang) * pwr * 26;
       targetY += Math.sin(ang) * pwr * 16;
     }
@@ -1161,6 +1163,7 @@ export class GameRenderer {
             alpha: 0.96,
             fuseRatio: sa[5] || 0,
             activeTimer: sa[6] || 0,
+            scale: sa[7] || 1,
             isStuck: true,
           });
         }
@@ -1196,6 +1199,7 @@ export class GameRenderer {
           this._drawArrow(ctx, ar[1], ar[2], ar[3], ar[4], {
             alpha: 1,
             spin: ar[6] || 0,
+            scale: ar[7] || 1,
             isFlying: true,
           });
         }
@@ -1536,7 +1540,11 @@ export class GameRenderer {
       ctx.roundRect(bx - 1, by + 5, bw + 2, 4, 2);
       ctx.fill();
 
-      ctx.fillStyle = p.ex ? 'rgba(239, 68, 68, 0.85)' : 'rgba(56, 189, 248, 0.78)';
+      ctx.fillStyle = p.ex
+        ? 'rgba(239, 68, 68, 0.85)'
+        : (p.rs || 0) >= 2
+          ? 'rgba(245, 158, 11, 0.88)'
+          : 'rgba(56, 189, 248, 0.78)';
       ctx.beginPath();
       ctx.roundRect(bx, by + 6, bw * stRatio, 2, 1);
       ctx.fill();
@@ -1733,11 +1741,11 @@ export class GameRenderer {
       ctx.fill();
     }
 
-    // Bow & nocked arrow
+    // Bow & nocked arrow (strictly follows authoritative real draw p.pw)
     if (p.al) {
       const shX = tx + Math.sin(ta) * 14 * scale;
       const shY = ty - Math.cos(ta) * 14 * scale;
-      const draw = p.am ? Math.max(0.05, p.pw || 0) : 0;
+      const draw = p.am ? clamp(p.pw || 0, 0, 1) : 0;
       this._drawBow(ctx, shX, shY, p.ag || 0, draw, p.at || 'default', !!p.am, scale, hasLongbow);
     }
   }
@@ -2523,12 +2531,15 @@ export class GameRenderer {
     const scale = archer.sc || 1;
     const [tx, ty, ta] = archer.b[PART_INDEX.torso];
     const angle = drag.angle ?? drag.ang ?? 0;
-    const power = drag.power ?? drag.pwr ?? 0;
+    const realDraw = clamp(archer.pw || 0, 0, 1);
+    const readyToFire = realDraw >= MIN_DRAW;
+    const inNock = Boolean(archer.nc);
+    const rapidStack = archer.rs || 0;
     const sx = tx + Math.sin(ta) * 14 * scale + Math.cos(angle) * 34 * scale;
     const sy = ty - Math.cos(ta) * 14 * scale + Math.sin(angle) * 34 * scale;
 
     ctx.save();
-    // Reverse-drag slingshot line & pull handle
+    // Reverse-drag slingshot line & pull handle with real-draw progress arc
     if (typeof drag.startX === 'number' && typeof drag.curX === 'number') {
       ctx.strokeStyle = 'rgba(241, 245, 249, 0.28)';
       ctx.lineWidth = 1.8;
@@ -2544,17 +2555,50 @@ export class GameRenderer {
       ctx.arc(drag.startX, drag.startY, 5.5, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = archer.ex ? '#ef4444' : power >= 0.94 ? '#fde047' : '#f8fafc';
+      // Subtle pulsing amber halo when rapid-fire fatigue >= 2 stacks
+      if (rapidStack >= 2) {
+        const pulse = 0.45 + Math.sin(this.time * 12) * 0.3;
+        ctx.strokeStyle = `rgba(245, 158, 11, ${pulse})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(drag.curX, drag.curY, 16, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Base ring
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.32)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(drag.curX, drag.curY, 10, 0, Math.PI * 2);
+      ctx.arc(drag.curX, drag.curY, 11, 0, Math.PI * 2);
       ctx.stroke();
+
+      // Authoritative realDraw progress arc
+      const arcColor = archer.ex
+        ? '#ef4444'
+        : !readyToFire
+          ? '#94a3b8'
+          : realDraw >= 0.94
+            ? '#fde047'
+            : '#38bdf8';
+      if (realDraw > 0.01) {
+        ctx.strokeStyle = arcColor;
+        ctx.lineWidth = 2.6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(drag.curX, drag.curY, 11, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * realDraw);
+        ctx.stroke();
+      }
     }
 
-    // Exact Matter.js ballistic trajectory dots (16 dots, tremor-jittered when exhausted / tr > 0)
+    // Exact Matter.js ballistic trajectory dots driven strictly by real draw
+    if (inNock || realDraw <= 0.02) {
+      ctx.restore();
+      return;
+    }
+
     const arrowId = archer.at || 'default';
     const meta = ARROWS[arrowId] || ARROWS.default;
-    const speed = arrowSpeedFromPower(power, arrowId, false) * (archer.eq?.[5] ? 1.08 : 1);
+    const speed = arrowSpeedFromPower(realDraw, arrowId, false) * (archer.eq?.[5] ? 1.08 : 1);
     const tremor = archer.ex ? 1 : clamp(archer.tr || 0, 0, 1);
 
     let px = sx;
@@ -2564,8 +2608,10 @@ export class GameRenderer {
     const gTick = GRAVITY_Y * GRAVITY_SCALE * DT_MS * DT_MS;
     const damp = 1 - ARROW_AIR_FRICTION;
 
-    const dotCol = archer.ex ? '#ef4444' : meta.color || '#f8fafc';
-    for (let i = 1; i <= 16; i++) {
+    const dotCount = Math.max(4, Math.round(4 + realDraw * 12));
+    const dotCol = archer.ex ? '#ef4444' : !readyToFire ? '#94a3b8' : meta.color || '#f8fafc';
+    const alphaMult = readyToFire ? 0.82 : 0.38;
+    for (let i = 1; i <= dotCount; i++) {
       // Simulate 2 physics ticks per preview dot so arc stretches visibly forward
       for (let sub = 0; sub < 2; sub++) {
         vy = (vy + gTick) * damp;
@@ -2575,7 +2621,7 @@ export class GameRenderer {
       }
       const jx = tremor > 0 ? Math.sin(this.time * 42 + i * 2.1) * tremor * i * 0.8 : 0;
       const jy = tremor > 0 ? Math.cos(this.time * 37 + i * 1.7) * tremor * i * 0.8 : 0;
-      const alpha = (1 - i / 17.5) * 0.82;
+      const alpha = (1 - i / (dotCount + 1.5)) * alphaMult;
       ctx.fillStyle = dotCol;
       ctx.globalAlpha = alpha;
       ctx.beginPath();

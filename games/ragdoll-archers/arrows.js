@@ -2,7 +2,16 @@
 
 export const WORLD_W = 1280;
 export const WORLD_H = 720;
-export const DT_MS = 1000 / 60;
+export const FIXED_DT = 1 / 60;
+export const DT_MS = FIXED_DT * 1000;
+export const BASE_PULL_RATE = 1.25;
+export const MIN_DRAW = 0.28;
+export const NOCK_COOLDOWN = 0.22;
+export const CANCEL_STAMINA_COST = 2;
+export const RAPID_WINDOW = 1.25;
+export const RAPID_MAX_STACK = 4;
+export const STAMINA_REGEN_DELAY = 0.9;
+export const STAMINA_REGEN_RATE = 10.5;
 export const GRAVITY_Y = 0.95;
 export const GRAVITY_SCALE = 0.001;
 export const ARROW_AIR_FRICTION = 0.0018;
@@ -60,8 +69,9 @@ export const ARROWS = {
     accent: '#cbd5e1',
     trailColor: 'rgba(248,250,252,0.55)',
     stats: { dmg: 3, stm: 1, wgt: 2 },
-    baseDamage: 22,
-    staminaRate: 0.28,
+    baseDamage: 26,
+    shotCost: 5.5,
+    holdMult: 0.45,
     weight: 0.85,
     speedMult: 1.05,
     stick: true,
@@ -76,8 +86,9 @@ export const ARROWS = {
     accent: '#16a34a',
     trailColor: 'rgba(74,222,128,0.6)',
     stats: { dmg: 4, stm: 2, wgt: 2 },
-    baseDamage: 12,
-    staminaRate: 1.15,
+    baseDamage: 14,
+    shotCost: 10.5,
+    holdMult: 0.85,
     weight: 0.95,
     speedMult: 1.0,
     stick: true,
@@ -91,9 +102,10 @@ export const ARROWS = {
     color: '#38bdf8',
     accent: '#e0f2fe',
     trailColor: 'rgba(56,189,248,0.72)',
-    stats: { dmg: 2, stm: 3, wgt: 2 },
-    baseDamage: 15,
-    staminaRate: 1.35,
+    stats: { dmg: 3, stm: 3, wgt: 2 },
+    baseDamage: 18,
+    shotCost: 12.5,
+    holdMult: 0.95,
     weight: 0.95,
     speedMult: 1.05,
     stick: true,
@@ -108,8 +120,9 @@ export const ARROWS = {
     accent: '#fbcfe8',
     trailColor: 'rgba(244,114,182,0.6)',
     stats: { dmg: 1, stm: 2, wgt: 1 },
-    baseDamage: 6,
-    staminaRate: 1.15,
+    baseDamage: 7,
+    shotCost: 10.5,
+    holdMult: 0.85,
     weight: 0.72,
     speedMult: 0.96,
     stick: true,
@@ -124,8 +137,9 @@ export const ARROWS = {
     accent: '#f1f5f9',
     trailColor: 'rgba(148,163,184,0.55)',
     stats: { dmg: 5, stm: 5, wgt: 5 },
-    baseDamage: 30,
-    staminaRate: 2.25,
+    baseDamage: 35,
+    shotCost: 25.0,
+    holdMult: 1.45,
     weight: 1.55,
     speedMult: 0.86,
     stick: true,
@@ -140,8 +154,9 @@ export const ARROWS = {
     accent: '#fed7aa',
     trailColor: 'rgba(251,146,60,0.65)',
     stats: { dmg: 4, stm: 4, wgt: 4 },
-    baseDamage: 10,
-    staminaRate: 2.05,
+    baseDamage: 12,
+    shotCost: 21.0,
+    holdMult: 1.30,
     weight: 1.35,
     speedMult: 0.88,
     stick: true,
@@ -155,9 +170,10 @@ export const ARROWS = {
     color: '#ef4444',
     accent: '#fde047',
     trailColor: 'rgba(239,68,68,0.7)',
-    stats: { dmg: 4, stm: 5, wgt: 4 },
-    baseDamage: 6,
-    staminaRate: 2.65,
+    stats: { dmg: 5, stm: 5, wgt: 4 },
+    baseDamage: 8,
+    shotCost: 30.0,
+    holdMult: 1.60,
     weight: 1.48,
     speedMult: 0.84,
     stick: true,
@@ -171,9 +187,10 @@ export const ARROWS = {
     color: '#64748b',
     accent: '#e2e8f0',
     trailColor: 'rgba(100,116,139,0.55)',
-    stats: { dmg: 3, stm: 5, wgt: 5 },
-    baseDamage: 22,
-    staminaRate: 2.2,
+    stats: { dmg: 4, stm: 5, wgt: 5 },
+    baseDamage: 26,
+    shotCost: 24.0,
+    holdMult: 1.40,
     weight: 1.85,
     speedMult: 0.84,
     stick: false,
@@ -187,9 +204,10 @@ export const ARROWS = {
     color: '#e11d48',
     accent: '#fda4af',
     trailColor: 'rgba(225,29,72,0.65)',
-    stats: { dmg: 2, stm: 3, wgt: 2 },
-    baseDamage: 16,
-    staminaRate: 1.35,
+    stats: { dmg: 3, stm: 3, wgt: 2 },
+    baseDamage: 19,
+    shotCost: 13.0,
+    holdMult: 1.00,
     weight: 0.95,
     speedMult: 1.02,
     stick: true,
@@ -203,9 +221,10 @@ export const ARROWS = {
     color: '#60a5fa',
     accent: '#f87171',
     trailColor: 'rgba(96,165,250,0.6)',
-    stats: { dmg: 2, stm: 2, wgt: 3 },
-    baseDamage: 18,
-    staminaRate: 1.1,
+    stats: { dmg: 3, stm: 2, wgt: 3 },
+    baseDamage: 21,
+    shotCost: 10.0,
+    holdMult: 0.80,
     weight: 1.1,
     speedMult: 0.98,
     stick: true,
@@ -215,13 +234,16 @@ export const ARROWS = {
     name: 'Shot',
     zhName: '霰弹箭',
     short: '散射',
-    desc: '一次射出5支扇形散射箭覆盖宽阔空域',
+    desc: '一次射出1主2副共3支扇形散射箭',
     color: '#fbbf24',
     accent: '#fef3c7',
     trailColor: 'rgba(251,191,36,0.6)',
-    stats: { dmg: 4, stm: 4, wgt: 3 },
-    baseDamage: 7,
-    staminaRate: 1.95,
+    stats: { dmg: 3, stm: 4, wgt: 3 },
+    baseDamage: 24,
+    mainDamage: 12,
+    subDamage: 6,
+    shotCost: 19.0,
+    holdMult: 1.20,
     weight: 1.2,
     speedMult: 1.08,
     stick: true,
@@ -236,8 +258,9 @@ export const ARROWS = {
     accent: '#ffccd5',
     trailColor: 'rgba(255,42,85,0.78)',
     stats: { dmg: 3, stm: 4, wgt: 2 },
-    baseDamage: 14,
-    staminaRate: 1.85,
+    baseDamage: 17,
+    shotCost: 18.5,
+    holdMult: 1.20,
     weight: 0.92,
     speedMult: 0.95,
     stick: true,
@@ -328,10 +351,11 @@ function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
-export function arrowSpeedFromPower(power, arrowId = 'default', weak = false) {
+export function arrowSpeedFromPower(draw, arrowId = 'default', weak = false) {
   if (weak) return 5.8;
+  const d = clamp(Number(draw) || 0, 0, 1);
   const speedMult = ARROWS[arrowId]?.speedMult || 1;
-  return (9.2 + 16.5 * clamp(Number(power) || 0, 0.08, 1)) * speedMult;
+  return (6.5 + 19.5 * Math.pow(d, 1.25)) * speedMult;
 }
 
 export function bodyToWorldOffset(body, localX, localY, localAngle = 0) {

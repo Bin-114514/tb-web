@@ -329,9 +329,20 @@ html, body {
   animation: pulseBorder 0.35s infinite alternate;
 }
 
+.meter-track.st-track.rapid-fatigue {
+  border-color: rgba(245, 158, 11, 0.88);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+  animation: pulseAmber 0.55s infinite alternate;
+}
+
 @keyframes pulseBorder {
   from { box-shadow: 0 0 4px rgba(239, 68, 68, 0.4); }
   to { box-shadow: 0 0 12px rgba(239, 68, 68, 0.9); }
+}
+
+@keyframes pulseAmber {
+  from { box-shadow: 0 0 3px rgba(245, 158, 11, 0.25); }
+  to { box-shadow: 0 0 10px rgba(245, 158, 11, 0.72); }
 }
 
 .meter-fill {
@@ -370,7 +381,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   min-height: 24px;
 }
 
@@ -391,6 +403,8 @@ html, body {
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.08em;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: transform 90ms ease, background 120ms ease, border-color 120ms ease;
 }
@@ -430,6 +444,7 @@ html, body {
   border-radius: 999px;
   border: 1px solid transparent;
   letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
 .status-pill.poison {
@@ -448,6 +463,12 @@ html, body {
   color: #fecaca;
   background: rgba(127, 29, 29, 0.8);
   border-color: rgba(248, 113, 113, 0.68);
+}
+
+.status-pill.rapid {
+  color: #fde68a;
+  background: rgba(120, 53, 15, 0.78);
+  border-color: rgba(245, 158, 11, 0.72);
 }
 
 .status-pill.burn {

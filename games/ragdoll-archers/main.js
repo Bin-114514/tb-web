@@ -4,7 +4,7 @@
 import {
   WORLD_W,
   WORLD_H,
-  DT_MS,
+  FIXED_DT,
   BO5_WINS,
   ARROW_ORDER,
   DEFAULT_LOADOUT,
@@ -622,6 +622,9 @@ function handleEventsForAudioAndVFX(events) {
           cancelLocalDrag(true);
         }
         break;
+      case 'draw_cancel':
+        sfx.playDrawCancel();
+        break;
       case 'hit':
         sfx.playHit(Boolean(ev.crit || ev.isCrit || (ev.dmg && ev.dmg >= 25)));
         break;
@@ -715,6 +718,7 @@ function renderStatusPills(el, p) {
   if (p.el > 0) pills.push('<span class="status-pill electro">电击</span>');
   if (p.bn) pills.push('<span class="status-pill burn">灼烧</span>');
   if (p.bo > 0) pills.push('<span class="status-pill balloon">浮空</span>');
+  if (p.rs >= 2) pills.push(`<span class="status-pill rapid">连射×${p.rs}</span>`);
   if (p.ex) pills.push('<span class="status-pill exhausted">力竭</span>');
   el.innerHTML = pills.join('');
 }
@@ -1014,11 +1018,13 @@ function updateHud(state) {
     ui.p1StBar.style.width = `${Math.max(0, Math.min(100, (p1.st / p1MaxSt) * 100))}%`;
     ui.p1StBar.classList.toggle('exhausted', Boolean(p1.ex));
     ui.p1StBar.parentElement?.classList.toggle('exhausted', Boolean(p1.ex));
+    ui.p1StBar.parentElement?.classList.toggle('rapid-fatigue', !p1.ex && (p1.rs || 0) >= 2);
   }
   if (ui.p2StBar) {
     ui.p2StBar.style.width = `${Math.max(0, Math.min(100, (p2.st / p2MaxSt) * 100))}%`;
     ui.p2StBar.classList.toggle('exhausted', Boolean(p2.ex));
     ui.p2StBar.parentElement?.classList.toggle('exhausted', Boolean(p2.ex));
+    ui.p2StBar.parentElement?.classList.toggle('rapid-fatigue', !p2.ex && (p2.rs || 0) >= 2);
   }
   if (ui.p1StText) ui.p1StText.textContent = String(Math.max(0, Math.floor(p1.st)));
   if (ui.p2StText) ui.p2StText.textContent = String(Math.max(0, Math.floor(p2.st)));
@@ -1426,6 +1432,7 @@ function buildInterpolatedState(now) {
       out.p[i].b[j][2] = lerpAngle(a.b[j][2], b.b[j][2], alpha);
     }
     out.p[i].ag = lerpAngle(a.ag, b.ag, alpha);
+    out.p[i].pw = lerp(a.pw || 0, b.pw || 0, alpha);
   }
 
   if (Array.isArray(currSnap.ar) && Array.isArray(prevSnap.ar)) {
@@ -1544,7 +1551,7 @@ net.onMessage = (msg) => {
       if (phase !== 'shop') {
         if (msg.kind === 'shoot') {
           if (typeof msg.slot === 'number') world.selectArrowSlot(1, msg.slot);
-          world.shoot(1, Number(msg.ang) || Math.PI, Number(msg.pwr) || 0.1);
+          world.shoot(1, Number(msg.ang) || Math.PI);
         } else if (msg.kind === 'jump') {
           world.jump(1);
         }
@@ -1716,7 +1723,7 @@ ui.canvas.addEventListener('pointerdown', (e) => {
   drag.curX = pt.x;
   drag.curY = pt.y;
   drag.angle = pid === 0 ? -0.15 : Math.PI + 0.15;
-  drag.power = 0.08;
+  drag.power = 0;
 
   try { ui.canvas.setPointerCapture(e.pointerId); } catch {}
 
@@ -1736,8 +1743,9 @@ ui.canvas.addEventListener('pointermove', (e) => {
   const dist = Math.hypot(dx, dy);
   if (dist > 4) {
     drag.angle = Math.atan2(dy, dx);
-    drag.power = Math.max(0.08, Math.min(1, dist / MAX_DRAG_PX));
-    sfx.playBowCreak(drag.power);
+    drag.power = Math.min(1, dist / MAX_DRAG_PX);
+  } else {
+    drag.power = 0;
   }
 });
 
@@ -1746,10 +1754,10 @@ function releaseShot(e) {
   const dist = Math.hypot(drag.startX - drag.curX, drag.startY - drag.curY);
   const pid = drag.playerId;
   const ang = drag.angle;
-  const pwr = drag.power;
   drag.active = false;
   drag.pointerId = null;
   drag.power = 0;
+  sfx.resetDraw();
 
   if (dist < MIN_DRAG_PX) {
     if (mode === 'client') sendClientInput(true);
@@ -1757,11 +1765,12 @@ function releaseShot(e) {
   }
 
   if (mode === 'client') {
+    // Send authoritative shoot action BEFORE clearing aim state so host keeps current real draw.
+    net.send({ t: 'act', kind: 'shoot', ang, slot: activeSlot });
     sendClientInput(true);
-    net.send({ t: 'act', kind: 'shoot', ang, pwr, slot: activeSlot });
   } else if (world) {
     world.selectArrowSlot(pid, activeSlot);
-    world.shoot(pid, ang, pwr);
+    world.shoot(pid, ang);
   }
 }
 
@@ -2107,11 +2116,11 @@ refreshLoadoutUI();
 
 let lastFrameMs = performance.now();
 let accumulator = 0;
+const MAX_FRAME_DT = 0.05;
 
 function frame(now) {
-  const elapsed = Math.min(80, Math.max(0, now - lastFrameMs));
+  const dt = Math.min(MAX_FRAME_DT, Math.max(0, (now - lastFrameMs) / 1000));
   lastFrameMs = now;
-  const dt = elapsed / 1000;
 
   if (mode === 'lobby') {
     renderer.renderLobbyBackdrop(dt);
@@ -2147,28 +2156,39 @@ function frame(now) {
           slot: activeSlot,
         });
 
-        accumulator += elapsed;
-        while (accumulator >= DT_MS) {
+        accumulator += dt;
+        let stepped = false;
+        while (accumulator >= FIXED_DT) {
           world.step(mode === 'solo');
-          accumulator -= DT_MS;
+          accumulator -= FIXED_DT;
+          stepped = true;
         }
 
-        const events = world.drainEvents();
-        applyGoldEvents(events);
-        const snap = world.getSnapshot(events);
-        renderState = snap;
-        if (events.length > 0) handleEventsForAudioAndVFX(events);
-        updateHud(snap);
+        if (stepped || !renderState) {
+          const events = world.drainEvents();
+          applyGoldEvents(events);
+          const snap = world.getSnapshot(events);
+          renderState = snap;
+          if (events.length > 0) handleEventsForAudioAndVFX(events);
+          updateHud(snap);
 
-        if (mode === 'host' && (events.length > 0 || now - lastBroadcastMs >= SNAP_BROADCAST_INTERVAL_MS)) {
-          lastBroadcastMs = now;
-          net.send(snap);
+          if (mode === 'host' && (events.length > 0 || now - lastBroadcastMs >= SNAP_BROADCAST_INTERVAL_MS)) {
+            lastBroadcastMs = now;
+            net.send(snap);
+          }
         }
       }
     }
   } else if (mode === 'client') {
     if (phase !== 'shop') sendClientInput(false);
     renderState = buildInterpolatedState(now);
+  }
+
+  if (drag.active && phase !== 'shop' && !paused) {
+    const localState = renderState?.p?.[localPlayerId()];
+    if (localState?.am) {
+      sfx.playBowCreak(localState.pw || 0);
+    }
   }
 
   renderer.update(dt, renderState);
@@ -2181,40 +2201,98 @@ requestAnimationFrame(frame);
 // --- Invariant Self-Check ---
 
 window.__runSelfCheck = () => {
-  // 1. All 12 arrow IDs exist in ARROWS.
-  const expectedIds = [
-    'default', 'poison', 'electro', 'balloon', 'axe', 'chainsaw',
-    'tnt', 'mace', 'vampire', 'magnet', 'shot', 'laser',
-  ];
+  // 1. Verify all 12 arrows match Phase 1 stats table.
+  const expectedTable = {
+    default: { baseDamage: 26, shotCost: 5.5, holdMult: 0.45, weight: 0.85, speedMult: 1.05 },
+    magnet: { baseDamage: 21, shotCost: 10.0, holdMult: 0.80 },
+    balloon: { baseDamage: 7, shotCost: 10.5, holdMult: 0.85 },
+    poison: { baseDamage: 14, shotCost: 10.5, holdMult: 0.85 },
+    electro: { baseDamage: 18, shotCost: 12.5, holdMult: 0.95 },
+    vampire: { baseDamage: 19, shotCost: 13.0, holdMult: 1.00 },
+    shot: { baseDamage: 24, shotCost: 19.0, holdMult: 1.20 },
+    laser: { baseDamage: 17, shotCost: 18.5, holdMult: 1.20 },
+    chainsaw: { baseDamage: 12, shotCost: 21.0, holdMult: 1.30 },
+    mace: { baseDamage: 26, shotCost: 24.0, holdMult: 1.40 },
+    axe: { baseDamage: 35, shotCost: 25.0, holdMult: 1.45 },
+    tnt: { baseDamage: 8, shotCost: 30.0, holdMult: 1.60 },
+  };
+  const expectedIds = Object.keys(expectedTable);
   for (const id of expectedIds) {
-    if (!ARROWS[id]) {
-      throw new Error(`Missing arrow definition: ${id}`);
+    const def = ARROWS[id];
+    if (!def) throw new Error(`Missing arrow definition: ${id}`);
+    const exp = expectedTable[id];
+    for (const [k, v] of Object.entries(exp)) {
+      if (Math.abs((def[k] ?? NaN) - v) > 1e-6) {
+        throw new Error(`Arrow ${id}.${k} mismatch: expected ${v}, got ${def[k]}`);
+      }
     }
   }
 
-  // 2. Balance checks: default drains slowly (~10/s), 0.9s regen delay, ~10.5/s regen, heavy TNT drains fast to weak_shoot.
+  // 2. Archer stats decoupling check.
   const stamWorld = new PhysicsWorld({
     mode: 'pvp',
     arenaIndex: 0,
     loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT],
     randomMode: false,
   });
+  const sStats = stamWorld.archers[0].stats;
+  for (const field of ['maxHp', 'maxStamina', 'staminaRegenRate', 'pullRate', 'damageMult']) {
+    if (typeof sStats?.[field] !== 'number') {
+      throw new Error(`Missing archer.stats.${field}`);
+    }
+  }
+
+  // 2a. Quick-click (< 0.2s, 10 ticks) must cancel draw, spawn 0 arrows, cost ~2 stamina.
   stamWorld.selectArrowSlot(0, 0);
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 10; i++) {
     stamWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 0 });
     stamWorld.step(false);
     stamWorld.drainEvents();
   }
-  const stAfter1Sec = stamWorld.getSnapshot([]).p[0].st;
-  if (!(stAfter1Sec > 85 && stAfter1Sec < 94)) {
-    throw new Error(`Expected slow default stamina drain after 1s (~89.9), got ${stAfter1Sec}`);
+  const cancelOk = stamWorld.shoot(0, -0.2);
+  const cancelEvs = stamWorld.drainEvents();
+  const stAfterCancel = stamWorld.getSnapshot([]).p[0].st;
+  if (cancelOk || stamWorld.flyingArrows.length !== 0 || !cancelEvs.some((ev) => ev.e === 'draw_cancel')) {
+    throw new Error('Quick-click (< 0.2s) did not trigger draw_cancel cleanly');
   }
-  // Release and verify 0.9s regen delay holds stamina steady before ~10.5/s recovery.
+  if (!(stAfterCancel > 96.5 && stAfterCancel < 98.5)) {
+    throw new Error(`Unexpected stamina after quick-click cancel: ${stAfterCancel}`);
+  }
+
+  // 2b. Default arrow 1.6s hold (96 ticks) -> draw === 1.0, release costs ~5.5, total ~13.8-14.5 spent; nockCooldown blocks redraw.
+  stamWorld.archers[0].stamina = 100;
+  stamWorld.archers[0].staminaRegenDelay = 0;
+  stamWorld.archers[0].rapidStack = 0;
+  stamWorld.archers[0].sinceLastShot = 99;
+  for (let i = 0; i < 96; i++) {
+    stamWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 0 });
+    stamWorld.step(false);
+    stamWorld.drainEvents();
+  }
+  if (Math.abs(stamWorld.archers[0].draw - 1.0) > 0.01) {
+    throw new Error(`Expected full draw=1.0 after 1.6s, got ${stamWorld.archers[0].draw}`);
+  }
+  const firedFull = stamWorld.shoot(0, -0.2);
+  stamWorld.drainEvents();
+  const stAfter16s = stamWorld.getSnapshot([]).p[0].st;
+  if (!firedFull || !(stAfter16s > 84 && stAfter16s < 88)) {
+    throw new Error(`Expected default 1.6s hold + shot stamina in 84..88, got ${stAfter16s}`);
+  }
+  if (!(stamWorld.archers[0].nockCooldown > 0.2)) {
+    throw new Error(`Expected nockCooldown ~0.22s after shot, got ${stamWorld.archers[0].nockCooldown}`);
+  }
+  stamWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 0 });
+  stamWorld.step(false);
+  if (stamWorld.archers[0].aiming || stamWorld.archers[0].draw > 0) {
+    throw new Error('Archer started redrawing during nockCooldown');
+  }
+
+  // 2c. Verify 0.9s regen delay & 10.5/s regen + bracers (+25% regen, -15% hold/shot).
   stamWorld.setInput(0, { crouch: false, aim: false, ang: -0.2, pwr: 0, slot: 0 });
   for (let i = 0; i < 42; i++) { stamWorld.step(false); stamWorld.drainEvents(); }
   const stDuringDelay = stamWorld.getSnapshot([]).p[0].st;
-  if (stDuringDelay > stAfter1Sec + 0.2) {
-    throw new Error(`Stamina regenerated too early during 0.9s delay (${stAfter1Sec} -> ${stDuringDelay})`);
+  if (stDuringDelay > stAfter16s + 0.2) {
+    throw new Error(`Stamina regenerated too early during 0.9s delay (${stAfter16s} -> ${stDuringDelay})`);
   }
   for (let i = 0; i < 75; i++) { stamWorld.step(false); stamWorld.drainEvents(); }
   const stAfterRegen = stamWorld.getSnapshot([]).p[0].st;
@@ -2222,7 +2300,74 @@ window.__runSelfCheck = () => {
     throw new Error(`Unexpected stamina regen rate (${stDuringDelay} -> ${stAfterRegen})`);
   }
 
-  // Heavy TNT (slot 3 in DEFAULT_LOADOUT) drains fast and forces weak_shoot at 0.
+  const brWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  brWorld.setEquipment(0, { helmet: false, chestplate: false, chestplateHp: 0, boots: false, bracers: true, longbow: false });
+  brWorld.archers[0].stamina = 100;
+  for (let i = 0; i < 60; i++) {
+    brWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 0 });
+    brWorld.step(false);
+    brWorld.drainEvents();
+  }
+  const brHoldUsed = 100 - brWorld.archers[0].stamina;
+  const brBeforeShot = brWorld.archers[0].stamina;
+  brWorld.shoot(0, -0.2);
+  const brShotCost = brBeforeShot - brWorld.archers[0].stamina;
+  if (!(Math.abs(brShotCost - 5.5 * 0.85) < 0.15) || brHoldUsed > 5.0) {
+    throw new Error(`Bracers reduction mismatch (holdUsed=${brHoldUsed.toFixed(2)}, shotCost=${brShotCost.toFixed(2)})`);
+  }
+
+  // 2d. Rapid-fire fatigue stack & decay + forced weak_shoot on low stamina release & hold zero.
+  const rapidWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  rapidWorld.selectArrowSlot(0, 0);
+  const fireFullOnce = (w) => {
+    for (let i = 0; i < 48; i++) {
+      w.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 0 });
+      w.step(false);
+      w.drainEvents();
+    }
+    const ok = w.shoot(0, -0.2);
+    const evs = w.drainEvents();
+    for (let i = 0; i < 14; i++) {
+      w.setInput(0, { crouch: false, aim: false, ang: -0.2, pwr: 0, slot: 0 });
+      w.step(false);
+      w.drainEvents();
+    }
+    return { ok, evs };
+  };
+  fireFullOnce(rapidWorld); // stack 0
+  if (rapidWorld.archers[0].rapidStack !== 0) {
+    throw new Error(`Expected rapidStack=0 on first shot, got ${rapidWorld.archers[0].rapidStack}`);
+  }
+  fireFullOnce(rapidWorld); // within 1.25s -> stack 1
+  if (rapidWorld.archers[0].rapidStack !== 1) {
+    throw new Error(`Expected rapidStack=1 on quick follow-up shot, got ${rapidWorld.archers[0].rapidStack}`);
+  }
+  for (let i = 0; i < 80; i++) {
+    rapidWorld.setInput(0, { crouch: false, aim: false, ang: -0.2, pwr: 0, slot: 0 });
+    rapidWorld.step(false);
+    rapidWorld.drainEvents();
+  }
+  if (rapidWorld.archers[0].rapidStack !== 0) {
+    throw new Error(`Expected rapidStack to decay to 0 after >1.25s, got ${rapidWorld.archers[0].rapidStack}`);
+  }
+
+  // Low-stamina manual release (< finalShotCost * 0.35) forces weak_shoot.
+  const lowWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  lowWorld.selectArrowSlot(0, 3); // TNT shotCost=30, 0.35*30=10.5
+  lowWorld.archers[0].stamina = 15;
+  for (let i = 0; i < 20; i++) {
+    lowWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 3 });
+    lowWorld.step(false);
+    lowWorld.drainEvents();
+  }
+  lowWorld.archers[0].stamina = 5;
+  lowWorld.shoot(0, -0.2);
+  const lowEvs = lowWorld.drainEvents();
+  if (!lowEvs.some((ev) => ev.e === 'weak_shoot')) {
+    throw new Error('Manual release below 35% shotCost did not trigger weak_shoot');
+  }
+
+  // Continuous heavy TNT hold drains to 0 and triggers forced weak_shoot.
   const drainWorld = new PhysicsWorld({
     mode: 'pvp',
     arenaIndex: 0,
@@ -2230,29 +2375,48 @@ window.__runSelfCheck = () => {
     randomMode: false,
   });
   drainWorld.selectArrowSlot(0, 3);
-  let prevSt = drainWorld.getSnapshot([]).p[0].st;
-  let drainedTicks = 0;
   let sawWeakShoot = false;
-  for (let i = 0; i < 180; i++) {
+  let drainedTicks = 0;
+  for (let i = 0; i < 600; i++) {
     drainWorld.setInput(0, { crouch: false, aim: true, ang: -0.2, pwr: 1.0, slot: 3 });
     drainWorld.step(false);
+    drainedTicks += 1;
     const evs = drainWorld.drainEvents();
-    const curSt = drainWorld.getSnapshot([]).p[0].st;
-    if (curSt < prevSt) drainedTicks += 1;
-    prevSt = curSt;
     if (evs.some((ev) => ev.e === 'weak_shoot')) {
       sawWeakShoot = true;
       break;
     }
   }
-  if (drainedTicks < 45 || drainedTicks > 90) {
-    throw new Error(`TNT full-draw drain out of expected fast range (ticks=${drainedTicks})`);
-  }
   if (!sawWeakShoot) {
     throw new Error('Continuous TNT aim did not trigger forced weak_shoot when stamina reached 0');
   }
 
-  // 2b. Crouch lowers head height without horizontal walking drift, and pickups spawn at top & accelerate down.
+  // 2e. 3-arrow scatter check (1 main dmg=12 scale=1, 2 sub dmg=6 scale=0.78, shared volleyId).
+  const shotWorld = new PhysicsWorld({
+    mode: 'pvp',
+    arenaIndex: 0,
+    loadouts: [['shot', 'default', 'default', 'default', 'default', 'default'], DEFAULT_LOADOUT],
+    randomMode: false,
+  });
+  shotWorld.selectArrowSlot(0, 0);
+  for (let i = 0; i < 50; i++) {
+    shotWorld.setInput(0, { crouch: false, aim: true, ang: -0.1, pwr: 1.0, slot: 0 });
+    shotWorld.step(false);
+    shotWorld.drainEvents();
+  }
+  shotWorld.shoot(0, -0.1);
+  shotWorld.drainEvents();
+  if (shotWorld.flyingArrows.length !== 3) {
+    throw new Error(`Expected 3 scatter arrows, got ${shotWorld.flyingArrows.length}`);
+  }
+  const volleyId = shotWorld.flyingArrows[0].volleyId;
+  const mainCount = shotWorld.flyingArrows.filter((a) => a.baseDamage === 12 && Math.abs(a.visualScale - 1) < 0.01 && a.volleyId === volleyId).length;
+  const subCount = shotWorld.flyingArrows.filter((a) => a.baseDamage === 6 && Math.abs(a.visualScale - 0.78) < 0.01 && a.volleyId === volleyId).length;
+  if (!(volleyId > 0 && mainCount === 1 && subCount === 2)) {
+    throw new Error(`Scatter composition mismatch (volleyId=${volleyId}, main=${mainCount}, sub=${subCount})`);
+  }
+
+  // 2f. Crouch lowers head height without horizontal walking drift, and pickups spawn at top & accelerate down.
   const crouchWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
   for (let i = 0; i < 40; i++) { crouchWorld.step(false); crouchWorld.drainEvents(); }
   const standHead = crouchWorld.archers[0].parts.head.position;
@@ -2282,7 +2446,7 @@ window.__runSelfCheck = () => {
     throw new Error('Falling pickup did not accelerate downward');
   }
 
-  // 3. All 12 arrows can be fired and stepped without throwing or producing non-finite coordinates.
+  // 3. All 12 arrows can be drawn & fired and stepped without throwing or producing non-finite coordinates.
   const fireIds = [
     'balloon', 'tnt', 'chainsaw', 'laser', 'mace', 'axe',
     'magnet', 'vampire', 'shot', 'electro', 'poison', 'default',
@@ -2296,8 +2460,16 @@ window.__runSelfCheck = () => {
   for (let i = 0; i < fireIds.length; i++) {
     const pid = i < 6 ? 0 : 1;
     const slot = i % 6;
+    const ang = pid === 0 ? -0.18 : Math.PI + 0.18;
+    arrowWorld.archers[pid].stamina = 100;
+    arrowWorld.archers[pid].nockCooldown = 0;
+    arrowWorld.archers[pid].exhaustedLock = 0;
     arrowWorld.selectArrowSlot(pid, slot);
-    arrowWorld.shoot(pid, pid === 0 ? -0.18 : Math.PI + 0.18, 0.78);
+    for (let d = 0; d < 40; d++) {
+      arrowWorld.setInput(pid, { crouch: false, aim: true, ang, pwr: 0.78, slot });
+      arrowWorld.step(false);
+    }
+    arrowWorld.shoot(pid, ang);
     for (let s = 0; s < 12; s++) arrowWorld.step(false);
     arrowWorld.drainEvents();
   }
@@ -2324,7 +2496,7 @@ window.__runSelfCheck = () => {
   if (Math.abs(wx - 100) > 0.01 || Math.abs(wy - 210) > 0.01 || Math.abs(wa - Math.PI / 2) > 0.01) {
     throw new Error('bodyToWorldOffset check failed');
   }
-  if (!(arrowSpeedFromPower(1, 'default', false) > arrowSpeedFromPower(0.2, 'default', false))) {
+  if (!(arrowSpeedFromPower(1, 'default', false) > arrowSpeedFromPower(0.28, 'default', false))) {
     throw new Error('arrowSpeedFromPower scaling check failed');
   }
 
@@ -2346,8 +2518,10 @@ window.__runSelfCheck = () => {
   const heavySlots = [0, 1, 2, 0, 1, 2, 0, 1];
   for (const sl of heavySlots) {
     recoilWorld.archers[0].stamina = 100;
+    recoilWorld.archers[0].nockCooldown = 0;
+    recoilWorld.archers[0].draw = 1.0;
     recoilWorld.selectArrowSlot(0, sl);
-    recoilWorld.shoot(0, -0.1, 1.0);
+    recoilWorld.shoot(0, -0.1);
     for (let s = 0; s < 20; s++) { recoilWorld.step(false); recoilWorld.drainEvents(); }
   }
   const endRecX = recoilWorld.archers[0].parts.torso.position.x;
