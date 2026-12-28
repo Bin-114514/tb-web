@@ -31,7 +31,10 @@
             <span class="dot"></span>
           </div>
         </div>
-        <div class="solo-pill hidden" id="soloMeta">WAVE 1 · 击杀 0</div>
+        <div class="solo-pill hidden" id="soloMeta">
+          <span id="soloMetaText">WAVE 1 · 击杀 0</span>
+          <span class="solo-mode-tag hidden" id="soloModeTag">宝宝模式</span>
+        </div>
         <div class="boss-hud-bar hidden" id="bossHudBar" aria-label="Boss 血量">
           <div class="boss-hud-head">
             <span class="boss-hud-name" id="bossHudName">巨像重弓王</span>
@@ -154,9 +157,20 @@
             <div class="arrow-pool" id="arrowPool" aria-label="全部 12 种箭矢"></div>
           </div>
 
+          <div class="solo-mode-picker" id="soloModePicker" role="radiogroup" aria-label="单人模式难度">
+            <button type="button" class="solo-mode-opt baby" data-solo-preset="baby" role="radio" aria-checked="false">
+              <span class="solo-mode-name">宝宝爽玩</span>
+              <span class="solo-mode-desc">6槽全开 · 回满血 · 丝滑连射 · 金币×2</span>
+            </button>
+            <button type="button" class="solo-mode-opt standard active" data-solo-preset="standard" role="radio" aria-checked="true">
+              <span class="solo-mode-name">标准无尽</span>
+              <span class="solo-mode-desc">硬核生存 · 血量继承 · 前期平滑起步</span>
+            </button>
+          </div>
+
           <div class="mode-buttons">
             <button type="button" class="btn primary" id="btnSolo">
-              单人无尽 <span class="btn-sub">AI &amp; Boss</span>
+              开始单人 <span class="btn-sub" id="soloBtnSub">标准无尽</span>
             </button>
             <button type="button" class="btn secondary" id="btnOpenOnline">
               在线 PvP <span class="btn-sub">BO5 房间码</span>

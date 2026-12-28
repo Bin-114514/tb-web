@@ -36,6 +36,16 @@ import {
   MAX_EXTRA_LIVES,
   UPGRADE_ORDER,
   UPGRADE_DEFS,
+  BABY_BASE_PULL_RATE,
+  BABY_MIN_DRAW,
+  BABY_NOCK_COOLDOWN,
+  BABY_COST_MULT,
+  BABY_REGEN_MULT,
+  BABY_GOLD_MULT,
+  BABY_ENEMY_DMG_MULT,
+  BABY_ENEMY_HEADSHOT_CAP,
+  STANDARD_MINION_HEADSHOT_CAP,
+  STANDARD_BOSS_HEADSHOT_CAP,
   buildSoloLoadout,
   getBandageCost,
   getExtraLifeCost,
@@ -62,6 +72,7 @@ import { NetworkManager } from './network.js';
 
 const OPTS_KEY = 'ragdoll_archers_v2_opts';
 const LOADOUT_KEY = 'ragdoll_archers_v2_loadout';
+const SOLO_PRESET_KEY = 'ragdoll_archers_v2_solo_preset';
 const MIN_DRAG_PX = 8;
 const MAX_DRAG_PX = 185;
 const INPUT_SEND_INTERVAL_MS = 33;
@@ -82,6 +93,8 @@ const ui = {
   p2Dots: $('p2Dots'),
   arenaLabel: $('arenaLabel'),
   soloMeta: $('soloMeta'),
+  soloMetaText: $('soloMetaText'),
+  soloModeTag: $('soloModeTag'),
   bossHudBar: $('bossHudBar'),
   bossHudName: $('bossHudName'),
   bossHudHpText: $('bossHudHpText'),
@@ -117,6 +130,8 @@ const ui = {
   loadoutSlots: $('loadoutSlots'),
   arrowPool: $('arrowPool'),
   randomModeToggle: $('randomModeToggle'),
+  soloModePicker: $('soloModePicker'),
+  soloBtnSub: $('soloBtnSub'),
   btnSolo: $('btnSolo'),
   btnOpenOnline: $('btnOpenOnline'),
   roomModal: $('roomModal'),
@@ -231,6 +246,35 @@ let p2RandomMode = false;
 let pendingClientHello = null;
 let activeEditSlot = 0;
 let activeSlot = 0;
+
+function loadSoloPreset() {
+  try {
+    return localStorage.getItem(SOLO_PRESET_KEY) === 'baby' ? 'baby' : 'standard';
+  } catch {}
+  return 'standard';
+}
+
+function saveSoloPreset() {
+  try {
+    localStorage.setItem(SOLO_PRESET_KEY, soloPreset);
+  } catch {}
+}
+
+let soloPreset = loadSoloPreset();
+
+function syncSoloPresetUI() {
+  const isBaby = soloPreset === 'baby';
+  if (ui.soloModePicker) {
+    ui.soloModePicker.querySelectorAll('[data-solo-preset]').forEach((btn) => {
+      const act = btn.dataset.soloPreset === soloPreset;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-checked', String(act));
+    });
+  }
+  if (ui.soloBtnSub) {
+    ui.soloBtnSub.textContent = isBaby ? '宝宝爽玩' : '标准无尽';
+  }
+}
 
 function applySettings() {
   sfx.setEnabled(settings.sound);
@@ -699,6 +743,9 @@ function handleEventsForAudioAndVFX(events) {
       case 'gold_gain':
         sfx.playGoldCoin();
         break;
+      case 'friendly_fire':
+        sfx.playFriendlyFire();
+        break;
       case 'bow_block':
         sfx.playBowBlock();
         break;
@@ -932,8 +979,8 @@ function renderSoloStatsUI(myGold) {
     const isMax = lv >= def.maxLv;
     const price = getUpgradePrice(id, lv);
     const canBuy = !isMax && price !== null && myGold >= price;
-    const curVal = formatUpgradeValue(id, lv);
-    const nextVal = isMax ? 'MAX' : formatUpgradeValue(id, lv + 1);
+    const curVal = formatUpgradeValue(id, lv, soloPreset);
+    const nextVal = isMax ? 'MAX' : formatUpgradeValue(id, lv + 1, soloPreset);
     let pips = '';
     for (let i = 1; i <= def.maxLv; i++) {
       pips += `<span class="stat-pip${i <= lv ? ' on' : ''}" style="--pip-color:${def.color}"></span>`;
@@ -1089,7 +1136,9 @@ function renderShopUI(shop) {
   if (ui.shopHint) {
     ui.shopHint.textContent = isPvp
       ? '存活保留未碎装备 · 胸甲30G / 臂甲护盾35G修复'
-      : '单人无尽血量跨波继承 · 永久属性阵亡清零';
+      : soloPreset === 'baby'
+        ? '宝宝模式 · 波次自动回满血与体力 · 金币收益 ×2'
+        : '单人无尽血量跨波继承 · 永久属性阵亡清零';
   }
   if (ui.btnShopReady) {
     if (isPvp) {
@@ -1223,7 +1272,7 @@ function handleHostShopAction(pid, action, itemId = null, extra = null) {
       sfx.playSlotSwitch();
     }
   } else if (action === 'buy_upgrade' && econ.mode === 'solo' && soloProg) {
-    const res = buySoloUpgrade(econ, soloProg, itemId);
+    const res = buySoloUpgrade(econ, soloProg, itemId, soloPreset);
     if (res.ok) {
       changed = true;
       world.setPlayerStats(res.stats, { healDelta: res.healDelta, stamDelta: res.stamDelta });
@@ -1335,7 +1384,12 @@ function updateHud(state) {
       ui.soloMeta.classList.remove('hidden');
       const rem = state.rm ?? 0;
       const tot = state.tm ?? 1;
-      ui.soloMeta.textContent = `波次 ${state.wv || 1} · 剩余 ${rem}/${tot} · 击杀 ${state.kl || 0}`;
+      const metaText = `波次 ${state.wv || 1} · 剩余 ${rem}/${tot} · 击杀 ${state.kl || 0}`;
+      if (ui.soloMetaText) ui.soloMetaText.textContent = metaText;
+      else ui.soloMeta.textContent = metaText;
+      if (ui.soloModeTag) {
+        ui.soloModeTag.classList.toggle('hidden', state.sp !== 'baby');
+      }
     }
     if (ui.bossHudBar) {
       const bi = state.bi;
@@ -1367,6 +1421,7 @@ function updateHud(state) {
       renderDots(ui.p2Dots, state.sc?.[1] || 0);
     }
     if (ui.soloMeta) ui.soloMeta.classList.add('hidden');
+    if (ui.soloModeTag) ui.soloModeTag.classList.add('hidden');
     if (ui.bossHudBar) ui.bossHudBar.classList.add('hidden');
   }
 
@@ -1419,6 +1474,7 @@ function updateHud(state) {
             winReason: state.wr,
             wasBossWave,
             waveGoldEarned: mode === 'solo' ? world.waveGoldEarned : undefined,
+            soloPreset: mode === 'solo' ? soloPreset : 'standard',
             archers: world.archers,
           });
           world.syncGold(econ.gold);
@@ -1587,6 +1643,7 @@ function returnToLobby(notice = '') {
   if (ui.hostStatus) ui.hostStatus.textContent = notice || '点击“生成房间码”等待好友加入。';
   if (ui.joinStatus) ui.joinStatus.textContent = '';
   if (notice && ui.roomModal) ui.roomModal.classList.remove('hidden');
+  syncSoloPresetUI();
   refreshLoadoutUI();
 }
 
@@ -1609,18 +1666,19 @@ function startSolo() {
   renderer.clearDecals();
 
   econ = createEconomyState('solo');
-  soloProg = createSoloProgression();
+  soloProg = createSoloProgression(soloPreset);
   soloLoadout = buildSoloLoadout(loadoutSlots);
   activeShopTab = 'gear';
   shopEditSlot = -1;
   world = new PhysicsWorld({
     mode: 'solo',
+    soloPreset,
     arenaIndex: 0,
     loadouts: [[...soloLoadout], [...DEFAULT_LOADOUT]],
     randomMode,
   });
   world.setEquipment(0, econ.equip[0]);
-  world.setPlayerStats(computeSoloPlayerStats(soloProg.upgrades));
+  world.setPlayerStats(computeSoloPlayerStats(soloProg.upgrades, soloPreset));
   world.setUnlockedSlots(soloProg.unlockedSlots);
   world.setPlayerExtraLives(soloProg.extraLives);
   world.syncGold(econ.gold);
@@ -1689,13 +1747,14 @@ function resetMatchHost() {
   if (mode === 'solo') {
     phase = 'combat';
     econ = createEconomyState('solo');
-    soloProg = createSoloProgression();
+    soloProg = createSoloProgression(soloPreset);
     soloLoadout = buildSoloLoadout(loadoutSlots);
     activeShopTab = 'gear';
     shopEditSlot = -1;
     activeSlot = 0;
     world.resetMatch({
       mode: 'solo',
+      soloPreset,
       arenaIndex: 0,
       loadouts: [[...soloLoadout], [...DEFAULT_LOADOUT]],
       randomMode,
@@ -1703,7 +1762,7 @@ function resetMatchHost() {
       gold: econ.gold,
       unlockedSlots: soloProg.unlockedSlots,
       extraLives: 0,
-      playerStats: computeSoloPlayerStats(soloProg.upgrades),
+      playerStats: computeSoloPlayerStats(soloProg.upgrades, soloPreset),
     });
   } else {
     econ = createEconomyState('pvp');
@@ -2317,6 +2376,20 @@ if (ui.optBlood) {
   });
 }
 
+if (ui.soloModePicker) {
+  ui.soloModePicker.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-solo-preset]');
+    if (!btn) return;
+    const next = btn.dataset.soloPreset === 'baby' ? 'baby' : 'standard';
+    if (next === soloPreset) return;
+    soloPreset = next;
+    saveSoloPreset();
+    sfx.unlock();
+    sfx.playSlotSwitch();
+    syncSoloPresetUI();
+  });
+}
+
 if (ui.btnSolo) ui.btnSolo.addEventListener('click', startSolo);
 
 if (ui.btnOpenOnline) {
@@ -2479,6 +2552,7 @@ if (ui.btnRematch) {
 // --- Boot UI & Main Loop ---
 
 applySettings();
+syncSoloPresetUI();
 refreshLoadoutUI();
 
 let lastFrameMs = performance.now();
@@ -2978,14 +3052,171 @@ window.__runSelfCheck = () => {
   if (rollSoloPickupType(0.1) !== 'red_apple' || rollSoloPickupType(0.5) !== 'green_apple' || rollSoloPickupType(0.75) !== 'gold_apple' || rollSoloPickupType(0.9) !== 'bomb' || rollSoloPickupType(0.98) !== 'wing_apple') {
     throw new Error('Solo pickup weight distribution mismatch');
   }
-  if (getMaxConcurrentEnemies(0) !== 1 || getMaxConcurrentEnemies(1) !== 2 || getMaxConcurrentEnemies(2) !== 3 || getMaxConcurrentEnemies(3) !== 4 || getMaxConcurrentEnemies(6) !== 4) {
+  if (getMaxConcurrentEnemies(1) !== 1 || getMaxConcurrentEnemies(2) !== 2 || getMaxConcurrentEnemies(3) !== 2 || getMaxConcurrentEnemies(4) !== 3 || getMaxConcurrentEnemies(5) !== 3 || getMaxConcurrentEnemies(9) !== 3 || getMaxConcurrentEnemies(10) !== 4 || getMaxConcurrentEnemies(25) !== 4) {
     throw new Error('Concurrent enemy cap progression mismatch');
   }
-  const w1Cfg = getWaveConfig(1, 0);
-  const w10Cfg = getWaveConfig(10, 1);
-  const w25Cfg = getWaveConfig(25, 4);
-  if (w1Cfg.minionHp !== 95 || Math.abs(w1Cfg.damageMult - 1.0) > 0.01 || w10Cfg.maxConcurrent !== 2 || w25Cfg.maxConcurrent !== 4) {
-    throw new Error('Wave scaling curve mismatch');
+  const w1Cfg = getWaveConfig(1);
+  const w2Cfg = getWaveConfig(2);
+  const w3Cfg = getWaveConfig(3);
+  const w4Cfg = getWaveConfig(4);
+  const w5Cfg = getWaveConfig(5);
+  const w10Cfg = getWaveConfig(10);
+  const w25Cfg = getWaveConfig(25);
+  if (w1Cfg.minionHp !== 80 || Math.abs(w1Cfg.damageMult - 0.78) > 0.01 || w1Cfg.totalEnemies !== 1 || w1Cfg.maxConcurrent !== 1) {
+    throw new Error('Wave 1 smooth curve mismatch');
+  }
+  if (w2Cfg.minionHp !== 95 || Math.abs(w2Cfg.damageMult - 0.88) > 0.01 || w2Cfg.totalEnemies !== 2 || w2Cfg.maxConcurrent !== 2) {
+    throw new Error('Wave 2 curve mismatch');
+  }
+  if (w3Cfg.minionHp !== 110 || Math.abs(w3Cfg.damageMult - 0.96) > 0.01 || w3Cfg.totalEnemies !== 3 || w3Cfg.maxConcurrent !== 2) {
+    throw new Error('Wave 3 curve mismatch');
+  }
+  if (Math.abs(w4Cfg.damageMult - 1.05) > 0.01 || w4Cfg.totalEnemies !== 3 || w4Cfg.maxConcurrent !== 3) {
+    throw new Error('Wave 4 curve mismatch');
+  }
+  if (w5Cfg.totalEnemies !== 2 || w5Cfg.maxConcurrent !== 3 || w10Cfg.maxConcurrent !== 4 || w25Cfg.maxConcurrent !== 4) {
+    throw new Error('Boss wave concurrency curve mismatch');
+  }
+
+  // 12. Baby mode preset checks (6 slots, pullRate/minDraw/nock/cost/regen, no rapidStack, auto-heal, 2x gold, 0.7x dmg, 1.2x HS cap)
+  const babyProg = createSoloProgression('baby');
+  const babyStats = computeSoloPlayerStats(babyProg.upgrades, 'baby');
+  if (babyProg.unlockedSlots !== 6 || Math.abs(babyStats.pullRate - BABY_BASE_PULL_RATE) > 0.01 || Math.abs(babyStats.staminaRegenRate - 10.5 * BABY_REGEN_MULT) > 0.05) {
+    throw new Error('Baby mode stats/slots mismatch');
+  }
+  const babyWorld = new PhysicsWorld({
+    mode: 'solo',
+    soloPreset: 'baby',
+    arenaIndex: 0,
+    loadouts: [buildSoloLoadout(DEFAULT_LOADOUT), DEFAULT_LOADOUT],
+    randomMode: false,
+  });
+  if (babyWorld.unlockedSlots !== 6) throw new Error('Baby world did not unlock all 6 slots');
+  babyWorld.archers[0].draw = BABY_MIN_DRAW + 0.02;
+  babyWorld.archers[0].stamina = 100;
+  const babyFired = babyWorld.shoot(0, -0.2);
+  if (!babyFired || babyWorld.archers[0].rapidStack !== 0 || Math.abs(babyWorld.archers[0].nockCooldown - BABY_NOCK_COOLDOWN) > 0.01) {
+    throw new Error('Baby mode relaxed draw/nock/rapidStack failed');
+  }
+  const babyShotCost = 100 - babyWorld.archers[0].stamina;
+  if (Math.abs(babyShotCost - 5.5 * BABY_COST_MULT) > 0.15) {
+    throw new Error(`Baby mode shot cost mismatch: ${babyShotCost.toFixed(2)}`);
+  }
+  // Auto full-heal between waves
+  babyWorld.archers[0].hp = 23;
+  babyWorld.archers[0].stamina = 15;
+  babyWorld.winner = 0;
+  babyWorld.nextRound();
+  if (babyWorld.archers[0].hp !== babyWorld.archers[0].stats.maxHp || babyWorld.archers[0].stamina !== babyWorld.archers[0].stats.maxStamina) {
+    throw new Error('Baby mode did not auto-heal between waves');
+  }
+  // Baby upgrade keeps baby pullRate baseline
+  const babyEcon = createEconomyState('solo');
+  babyEcon.gold[0] = 500;
+  const babyUp = buySoloUpgrade(babyEcon, babyProg, 'pullSpeed', 'baby');
+  if (!babyUp.ok || !(babyUp.stats.pullRate > BABY_BASE_PULL_RATE * 1.09)) {
+    throw new Error('Baby upgrade reset pullRate baseline');
+  }
+  // Baby 2x kill gold event & headshot bonus breakdown
+  const babyVictim = babyWorld.archers.find((a) => a.id !== 0);
+  babyWorld.drainEvents();
+  babyWorld._applyDamage(babyVictim, 9999, 800, 400, 'headshot');
+  const bGoldEv = babyWorld.drainEvents().find((e) => e.e === 'gold_gain');
+  if (!bGoldEv || bGoldEv.amt !== Math.round((getWaveConfig(2).killGold + 15) * BABY_GOLD_MULT) || bGoldEv.hsAmt !== Math.round(15 * BABY_GOLD_MULT)) {
+    throw new Error(`Baby kill gold event mismatch: ${JSON.stringify(bGoldEv)}`);
+  }
+  // Baby enemy dmg x0.70 & enemy->player headshot cap 1.20x
+  babyWorld.jumpToWave(1);
+  const bwP0 = babyWorld.archers[0];
+  const bwE = babyWorld.archers.find((a) => a.id !== 0);
+  bwP0.hp = 100;
+  bwP0.helmet = 0;
+  bwP0.invulnTimer = 0;
+  babyWorld._spawnArrow(bwE, bwP0.parts.head.position.x + 20, bwP0.parts.head.position.y, Math.PI, 16, 'default', false, { draw: 1.0, baseDamage: 26 });
+  const bArrow = babyWorld.flyingArrows[babyWorld.flyingArrows.length - 1];
+  babyWorld._onArrowHit(bArrow, bwP0.parts.head);
+  const bHeadDmg = 100 - bwP0.hp;
+  const expectedBabyHs = 26 * BABY_ENEMY_HEADSHOT_CAP * 0.78 * BABY_ENEMY_DMG_MULT;
+  if (Math.abs(bHeadDmg - expectedBabyHs) > 2.5) {
+    throw new Error(`Baby enemy headshot cap/dmg mismatch: got ${bHeadDmg.toFixed(1)}, expected ~${expectedBabyHs.toFixed(1)}`);
+  }
+
+  // 13. Standard asymmetric headshot cap (1.40x minion, 1.55x boss) & player keeps 2.5x + staggered terrain & friendly fire
+  const stdWorld = new PhysicsWorld({
+    mode: 'solo',
+    soloPreset: 'standard',
+    arenaIndex: 0,
+    loadouts: [buildSoloLoadout(DEFAULT_LOADOUT), DEFAULT_LOADOUT],
+    randomMode: false,
+  });
+  const sP0 = stdWorld.archers[0];
+  const sE1 = stdWorld.archers.find((a) => a.id !== 0);
+  sP0.hp = 100;
+  sP0.helmet = 0;
+  sP0.invulnTimer = 0;
+  stdWorld._spawnArrow(sE1, sP0.parts.head.position.x + 20, sP0.parts.head.position.y, Math.PI, 16, 'default', false, { draw: 1.0, baseDamage: 26 });
+  stdWorld._onArrowHit(stdWorld.flyingArrows[stdWorld.flyingArrows.length - 1], sP0.parts.head);
+  const sMinionHsDmg = 100 - sP0.hp;
+  const expStdMinionHs = 26 * STANDARD_MINION_HEADSHOT_CAP * 0.78;
+  if (Math.abs(sMinionHsDmg - expStdMinionHs) > 2.5) {
+    throw new Error(`Standard minion->player headshot mismatch: got ${sMinionHsDmg.toFixed(1)}, expected ~${expStdMinionHs.toFixed(1)}`);
+  }
+  // Boss wave 5 headshot cap 1.55x
+  stdWorld.jumpToWave(5);
+  const sBoss = stdWorld.archers.find((a) => a.isBoss);
+  stdWorld.archers[0].hp = 100;
+  stdWorld.archers[0].helmet = 0;
+  stdWorld.archers[0].invulnTimer = 0;
+  stdWorld._spawnArrow(sBoss, stdWorld.archers[0].parts.head.position.x + 20, stdWorld.archers[0].parts.head.position.y, Math.PI, 16, 'default', false, { draw: 1.0, baseDamage: 26 });
+  stdWorld._onArrowHit(stdWorld.flyingArrows[stdWorld.flyingArrows.length - 1], stdWorld.archers[0].parts.head);
+  const sBossHsDmg = 100 - stdWorld.archers[0].hp;
+  const expStdBossHs = 26 * STANDARD_BOSS_HEADSHOT_CAP * getWaveConfig(5).damageMult;
+  if (Math.abs(sBossHsDmg - expStdBossHs) > 3.0) {
+    throw new Error(`Standard boss->player headshot mismatch: got ${sBossHsDmg.toFixed(1)}, expected ~${expStdBossHs.toFixed(1)}`);
+  }
+
+  // Friendly fire check + distinct perches check + all 3 staggered presets & W15 Sniper tower non-overlap / bounds check
+  const checkNoOverlap = (plats, label) => {
+    for (let i = 0; i < plats.length; i++) {
+      const a = plats[i];
+      if (a.x - a.w * 0.5 < 0 || a.x + a.w * 0.5 > WORLD_W || a.y - a.h * 0.5 < 0 || a.y + a.h * 0.5 > WORLD_H) {
+        throw new Error(`${label} platform out of canvas bounds: ${JSON.stringify(a)}`);
+      }
+      for (let j = i + 1; j < plats.length; j++) {
+        const b = plats[j];
+        if (a.isParapet || b.isParapet) continue;
+        const overlapX = Math.abs(a.x - b.x) < (a.w + b.w) * 0.5;
+        const overlapY = Math.abs(a.y - b.y) < (a.h + b.h) * 0.5;
+        if (overlapX && overlapY) {
+          throw new Error(`${label} platforms overlap: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
+        }
+      }
+    }
+  };
+  for (const wv of [1, 2, 3, 4, 10, 11, 12, 15]) {
+    stdWorld.jumpToWave(wv);
+    checkNoOverlap(stdWorld.wavePlatforms, `Wave ${wv}`);
+    const enemies = stdWorld.archers.filter((a) => a.id !== 0);
+    const perchSet = new Set(enemies.map((e) => e.perchSlot));
+    if (perchSet.size !== enemies.length) {
+      throw new Error(`Wave ${wv} enemies share same perchSlot!`);
+    }
+    if (wv === 2 && enemies.length !== 2) throw new Error('Wave 2 should start with 2 enemies');
+    if (wv === 4 && enemies.length !== 3) throw new Error('Wave 4 should start with 3 enemies');
+    if (wv === 15) {
+      const escorts = stdWorld.extraPlatforms.filter((p) => !p.isBossTower && !p.isParapet);
+      if (escorts.length !== 2) throw new Error(`Wave 15 Sniper should have 2 escort slabs, got ${escorts.length}`);
+    }
+  }
+  stdWorld.jumpToWave(2);
+  const [ffA, ffB] = stdWorld.archers.filter((a) => a.id !== 0);
+  ffB.helmet = 0;
+  stdWorld.drainEvents();
+  stdWorld._spawnArrow(ffA, ffB.parts.torso.position.x + 25, ffB.parts.torso.position.y, Math.PI, 15, 'default', false, { draw: 0.9, baseDamage: 26 });
+  stdWorld._onArrowHit(stdWorld.flyingArrows[stdWorld.flyingArrows.length - 1], ffB.parts.torso);
+  const ffEv = stdWorld.drainEvents().find((e) => e.e === 'friendly_fire');
+  if (!ffEv || !(ffEv.dmg > 0)) {
+    throw new Error('Enemy-on-enemy friendly fire event not emitted');
   }
 
   // Permanent stat tree & solo supplies

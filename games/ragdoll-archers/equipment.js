@@ -282,7 +282,7 @@ export function syncSurvivingEquipFromArcher(econ, pid, archer) {
   };
 }
 
-export function settleRoundEconomy(econ, mode, { winnerId, winReason = '', wasBossWave = false, waveGoldEarned, archers = [] } = {}) {
+export function settleRoundEconomy(econ, mode, { winnerId, winReason = '', wasBossWave = false, waveGoldEarned, soloPreset = 'standard', archers = [] } = {}) {
   if (!econ || (winnerId !== 0 && winnerId !== 1)) return;
   const isHeadshot = winReason === '爆头绝杀';
 
@@ -312,7 +312,9 @@ export function settleRoundEconomy(econ, mode, { winnerId, winReason = '', wasBo
   if (winnerId === 0) {
     syncSurvivingEquipFromArcher(econ, 0, archers[0]);
     if (typeof waveGoldEarned === 'number') {
-      econ.incomeNote[0] = `本波击杀赏金 +${Math.floor(waveGoldEarned)}G · 装备与血量跨波保留`;
+      econ.incomeNote[0] = soloPreset === 'baby'
+        ? `本波击杀赏金 +${Math.floor(waveGoldEarned)}G (×2) · 血量与体力已自动回满`
+        : `本波击杀赏金 +${Math.floor(waveGoldEarned)}G · 装备与血量跨波保留`;
       return;
     }
     const base = wasBossWave ? SOLO_BOSS_GOLD : SOLO_KILL_GOLD;

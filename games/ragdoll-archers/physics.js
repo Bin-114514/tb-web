@@ -45,6 +45,14 @@ import {
   SOLO_WING_GOLD,
   MAX_EXTRA_LIVES,
   SOLO_START_UNLOCKED_SLOTS,
+  BABY_MIN_DRAW,
+  BABY_NOCK_COOLDOWN,
+  BABY_COST_MULT,
+  BABY_GOLD_MULT,
+  BABY_ENEMY_DMG_MULT,
+  BABY_ENEMY_HEADSHOT_CAP,
+  STANDARD_MINION_HEADSHOT_CAP,
+  STANDARD_BOSS_HEADSHOT_CAP,
   getSoloPickupInterval,
   rollSoloPickupType,
   calcSoloAppleHeal,
@@ -247,6 +255,7 @@ function randomArrowId(preferSpecial = false) {
 export class PhysicsWorld {
   constructor({
     mode = 'solo',
+    soloPreset = 'standard',
     arenaIndex = 0,
     loadouts = [DEFAULT_LOADOUT, DEFAULT_LOADOUT],
     randomMode = false,
@@ -256,6 +265,7 @@ export class PhysicsWorld {
     this.M = M;
 
     this.mode = mode === 'pvp' ? 'pvp' : 'solo';
+    this.soloPreset = this.mode === 'solo' && soloPreset === 'baby' ? 'baby' : 'standard';
     this.arenaIndex = wrapArenaIndex(arenaIndex);
     this.loadouts = [
       normalizeLoadout(loadouts?.[0]),
@@ -279,18 +289,26 @@ export class PhysicsWorld {
     this.playerStats = { ...DEFAULT_BASE_STATS };
     this.soloCarryHp = null;
     this.playerExtraLives = 0;
-    this.unlockedSlots = this.mode === 'solo' ? SOLO_START_UNLOCKED_SLOTS : 6;
+    this.unlockedSlots = this.mode === 'solo'
+      ? (this.soloPreset === 'baby' ? 6 : SOLO_START_UNLOCKED_SLOTS)
+      : 6;
     this.baseArcherMass = 0;
     this.waveGoldEarned = 0;
     this.waveTotalEnemies = 1;
+    this.waveMaxConcurrent = 1;
 
     this.engine = null;
     this.resetMatch({
       mode: this.mode,
+      soloPreset: this.soloPreset,
       arenaIndex: this.arenaIndex,
       loadouts: this.loadouts,
       randomMode: this.randomMode,
     });
+  }
+
+  _isBabyP1(archer) {
+    return Boolean(this.mode === 'solo' && this.soloPreset === 'baby' && archer && archer.id === 0);
   }
 
   _getArcherById(id) {
@@ -376,6 +394,11 @@ export class PhysicsWorld {
     if (options.mode !== undefined) {
       this.mode = options.mode === 'pvp' ? 'pvp' : 'solo';
     }
+    if (options.soloPreset !== undefined) {
+      this.soloPreset = this.mode === 'solo' && options.soloPreset === 'baby' ? 'baby' : 'standard';
+    } else if (this.mode !== 'solo') {
+      this.soloPreset = 'standard';
+    }
     if (options.arenaIndex !== undefined) {
       this.arenaIndex = wrapArenaIndex(options.arenaIndex);
     }
@@ -405,8 +428,9 @@ export class PhysicsWorld {
     this.playerStats = options.playerStats ? { ...DEFAULT_BASE_STATS, ...options.playerStats } : { ...DEFAULT_BASE_STATS };
     this.soloCarryHp = null;
     this.playerExtraLives = Math.max(0, Math.min(MAX_EXTRA_LIVES, Math.floor(Number(options.extraLives) || 0)));
+    const defaultSlots = this.soloPreset === 'baby' ? 6 : SOLO_START_UNLOCKED_SLOTS;
     this.unlockedSlots = this.mode === 'solo'
-      ? clamp(Math.floor(Number(options.unlockedSlots) || SOLO_START_UNLOCKED_SLOTS), 1, 6)
+      ? clamp(Math.floor(Number(options.unlockedSlots) || defaultSlots), 1, 6)
       : 6;
     this.bossesKilled = 0;
 
@@ -421,9 +445,13 @@ export class PhysicsWorld {
 
   nextRound(arenaIndex) {
     if (this.mode === 'solo') {
-      const p0 = this.archers?.[0];
-      if (p0 && p0.alive) {
-        this.soloCarryHp = clamp(p0.hp, 1, this.playerStats.maxHp);
+      if (this.soloPreset === 'baby') {
+        this.soloCarryHp = this.playerStats.maxHp;
+      } else {
+        const p0 = this.archers?.[0];
+        if (p0 && p0.alive) {
+          this.soloCarryHp = clamp(p0.hp, 1, this.playerStats.maxHp);
+        }
       }
       if (this.winner === 0) {
         this.wave += 1;
@@ -563,58 +591,70 @@ export class PhysicsWorld {
 
     this.wavePlatforms = [...this.arena.platforms];
     this.rightPerches = [];
+    this.waveMaxConcurrent = 1;
 
     if (this.mode === 'solo') {
+      const leftPlats = this.arena.platforms.filter((p) => p.x < 540);
+      const makePerch = (slab, slot) => ({
+        slot,
+        x: slab.x,
+        y: slab.y - slab.h * 0.5 - 86,
+      });
+
       if (bossSpec && bossSpec.bossKey === 'sniper') {
         const towerPlats = getBossTowerPlatforms();
-        this.extraPlatforms.push(...towerPlats);
-        this.wavePlatforms.push(...towerPlats);
-        // Sniper takes perch 0 on top of the narrow stone tower (top y = 330)
+        // Reserve right-rear for Sniper tower; place 2 non-overlapping front/mid-low escort slabs
+        const escortSlabs = [
+          { x: 675, y: 558, w: 136, h: 44, kind: 'stone', seed: 401 },
+          { x: 848, y: 492, w: 132, h: 44, kind: 'stone', seed: 409 },
+        ];
+        this.extraPlatforms = [...towerPlats, ...escortSlabs];
+        this.wavePlatforms = [...leftPlats, ...this.extraPlatforms];
         this.rightPerches = [
           { slot: 0, x: 1052, y: 244, isTower: true },
-          { slot: 1, x: 875, y: 404 },
-          { slot: 2, x: 750, y: 284 },
-          { slot: 3, x: 960, y: 464 },
+          makePerch(escortSlabs[0], 1),
+          makePerch(escortSlabs[1], 2),
         ];
-        const extraMinionSlabs = [
-          { x: 875, y: 525, w: 120, h: 46, kind: 'stone', seed: 401 },
-          { x: 750, y: 398, w: 112, h: 40, kind: 'stone', seed: 409 },
-        ];
-        this.extraPlatforms.push(...extraMinionSlabs);
-        this.wavePlatforms.push(...extraMinionSlabs);
+        this.waveMaxConcurrent = Math.min(waveCfg.maxConcurrent, 3);
       } else {
-        const baseRightTop = p1Spawn.y + 86;
-        this.rightPerches = [
-          { slot: 0, x: p1Spawn.x, y: p1Spawn.y },
-          { slot: 1, x: 830, y: 336 },
-          { slot: 2, x: 1060, y: 246 },
-          { slot: 3, x: 700, y: 432 },
-        ];
-        // Add staggered right-side floating perches once maxConcurrent >= 2 (Waves 6+)
-        if (waveCfg.maxConcurrent >= 2) {
-          const extra = [
-            { x: 830, y: 452, w: 126, h: 46, kind: 'stone', seed: 421 },
-          ];
-          if (waveCfg.maxConcurrent >= 3) {
-            extra.push({ x: 1060, y: 362, w: 120, h: 44, kind: 'stone', seed: 433 });
-          }
+        const presetIdx = (this.wave - 1) % 3;
+        let rightSlabs = [];
+        if (presetIdx === 0) {
+          // Preset 0: Front-low, mid-step, back-high staircase (+ optional upper-front slab for 4-enemy waves)
+          const sA = { x: 685, y: 572, w: 146, h: 46, kind: 'stone', seed: 501 };
+          const sB = { x: 895, y: 504, w: 156, h: 48, kind: 'stone', seed: 509 };
+          const sC = { x: 1115, y: 428, w: 156, h: 50, kind: 'stone', seed: 521 };
+          rightSlabs = [sA, sB, sC];
+          this.rightPerches = [makePerch(sB, 0), makePerch(sA, 1), makePerch(sC, 2)];
           if (waveCfg.maxConcurrent >= 4) {
-            extra.push({ x: 700, y: 548, w: 118, h: 44, kind: 'stone', seed: 443 });
+            const sD = { x: 785, y: 318, w: 132, h: 38, kind: 'stone', seed: 529 };
+            rightSlabs.push(sD);
+            this.rightPerches.push(makePerch(sD, 3));
           }
-          // Avoid overlapping arena base slabs horizontally & vertically
-          for (const ep of extra) {
-            const overlaps = this.arena.platforms.some(
-              (ap) =>
-                Math.abs(ap.x - ep.x) < (ap.w + ep.w) * 0.45 &&
-                Math.abs(ap.y - ep.y) < (ap.h + ep.h) * 0.55
-            );
-            if (!overlaps) {
-              this.extraPlatforms.push(ep);
-              this.wavePlatforms.push(ep);
-            }
+        } else if (presetIdx === 1) {
+          // Preset 1: Front mid-low + rear stacked low/high pair (+ optional mid-high slab for 4-enemy waves)
+          const sA = { x: 705, y: 556, w: 156, h: 48, kind: 'stone', seed: 541 };
+          const sB = { x: 980, y: 568, w: 170, h: 52, kind: 'stone', seed: 547 };
+          const sC = { x: 1120, y: 378, w: 158, h: 46, kind: 'stone', seed: 557 };
+          rightSlabs = [sA, sB, sC];
+          this.rightPerches = [makePerch(sB, 0), makePerch(sA, 1), makePerch(sC, 2)];
+          if (waveCfg.maxConcurrent >= 4) {
+            const sD = { x: 845, y: 360, w: 138, h: 40, kind: 'stone', seed: 563 };
+            rightSlabs.push(sD);
+            this.rightPerches.push(makePerch(sD, 3));
           }
-          void baseRightTop;
+        } else {
+          // Preset 2: Staggered 4-slab matrix
+          const sA = { x: 675, y: 562, w: 146, h: 46, kind: 'stone', seed: 571 };
+          const sB = { x: 830, y: 416, w: 144, h: 44, kind: 'stone', seed: 577 };
+          const sC = { x: 995, y: 544, w: 160, h: 50, kind: 'stone', seed: 587 };
+          const sD = { x: 1145, y: 366, w: 146, h: 44, kind: 'stone', seed: 593 };
+          rightSlabs = [sA, sB, sC, sD];
+          this.rightPerches = [makePerch(sC, 0), makePerch(sA, 1), makePerch(sB, 2), makePerch(sD, 3)];
         }
+        this.extraPlatforms = rightSlabs;
+        this.wavePlatforms = [...leftPlats, ...rightSlabs];
+        this.waveMaxConcurrent = waveCfg.maxConcurrent;
       }
     }
 
@@ -695,8 +735,8 @@ export class PhysicsWorld {
       }
       this.waveTotalEnemies = this.enemyQueue.length;
 
-      // Spawn up to maxConcurrent enemies onto staggered right-side perches
-      const initialCount = Math.min(waveCfg.maxConcurrent, this.enemyQueue.length);
+      // Spawn up to waveMaxConcurrent enemies onto staggered right-side perches
+      const initialCount = Math.min(this.waveMaxConcurrent, this.enemyQueue.length);
       for (let i = 0; i < initialCount; i++) {
         this._spawnNextSoloEnemy();
       }
@@ -794,6 +834,7 @@ export class PhysicsWorld {
       aimAngle: Math.PI - 0.12,
       targetPower: 0.72,
       dodgeCd: 0,
+      jumpDodgeCd: 0,
       crouchTimer: 0,
       homePlatform: this._findPlatformNear(perch.x, perch.y + 88),
       shotCount: 0,
@@ -1026,6 +1067,7 @@ export class PhysicsWorld {
       burnTimer: 0,
       poisonTimer: 0,
       poisonTick: 0,
+      poisonOwnerId: -1,
       electroTimer: 0,
       electroTick: 0,
       arrowType: normalizeArrowId(opts.arrowType),
@@ -1116,16 +1158,18 @@ export class PhysicsWorld {
     if (!a || !a.alive || this.winner !== -1) return false;
     if (!forceWeak && (a.exhaustedLock > 0 || a.nockCooldown > 0)) return false;
 
+    const isBabyP1 = this._isBabyP1(a);
+    const minDraw = isBabyP1 ? BABY_MIN_DRAW : MIN_DRAW;
     const actualDraw = clamp(a.draw, 0, 1);
 
     // Layer 3: Below minimum draw threshold -> cancel release (no shot, small anti-spam cost).
-    if (!forceWeak && actualDraw < MIN_DRAW) {
+    if (!forceWeak && actualDraw < minDraw) {
       a.aiming = false;
       a.draw = 0;
       a.power = 0;
       const curInp = this.inputsById.get(pid);
       if (curInp) curInp.aim = false;
-      a.stamina = Math.max(0, a.stamina - CANCEL_STAMINA_COST);
+      a.stamina = Math.max(0, a.stamina - CANCEL_STAMINA_COST * (isBabyP1 ? BABY_COST_MULT : 1));
       a.staminaRegenDelay = STAMINA_REGEN_DELAY;
       this.events.push({
         e: 'draw_cancel',
@@ -1138,14 +1182,17 @@ export class PhysicsWorld {
 
     const arrowType = normalizeArrowId(a.arrowType);
     const arrowDef = getArrowDef(arrowType);
-    const nextRapidStack = a.sinceLastShot < RAPID_WINDOW
-      ? Math.min(RAPID_MAX_STACK, a.rapidStack + 1)
-      : a.rapidStack;
+    const nextRapidStack = isBabyP1
+      ? 0
+      : a.sinceLastShot < RAPID_WINDOW
+        ? Math.min(RAPID_MAX_STACK, a.rapidStack + 1)
+        : a.rapidStack;
     const bracerCostMult = a.equipment.bracers ? 0.85 : 1;
     const finalShotCost =
       (arrowDef.shotCost ?? 5.5) *
       (1 + 0.35 * Math.min(RAPID_MAX_STACK, nextRapidStack)) *
-      bracerCostMult;
+      bracerCostMult *
+      (isBabyP1 ? BABY_COST_MULT : 1);
 
     let isWeak = Boolean(forceWeak);
     if (!isWeak && a.stamina < finalShotCost * 0.35) {
@@ -1155,7 +1202,7 @@ export class PhysicsWorld {
 
     a.stamina = isWeak ? 0 : Math.max(0, a.stamina - finalShotCost);
     a.staminaRegenDelay = STAMINA_REGEN_DELAY;
-    a.nockCooldown = NOCK_COOLDOWN;
+    a.nockCooldown = isBabyP1 ? BABY_NOCK_COOLDOWN : NOCK_COOLDOWN;
     a.rapidStack = nextRapidStack;
     a.sinceLastShot = 0;
     a.rapidDecayTimer = 0;
@@ -1355,6 +1402,7 @@ export class PhysicsWorld {
     const arrow = {
       id: this.nextArrowId++,
       ownerId: owner.id,
+      ownerIsBoss: Boolean(owner.isBoss),
       type,
       weak,
       draw: clamp(meta.draw ?? 0, 0, 1),
@@ -1479,7 +1527,8 @@ export class PhysicsWorld {
 
       const arrowDef = getArrowDef(a.arrowType);
       const bracerMult = a.equipment.bracers ? 0.85 : 1;
-      const holdDrain = (3.5 + 11.5 * Math.pow(a.draw, 1.5)) * (arrowDef.holdMult ?? 1) * bracerMult;
+      const babyCostMult = this._isBabyP1(a) ? BABY_COST_MULT : 1;
+      const holdDrain = (3.5 + 11.5 * Math.pow(a.draw, 1.5)) * (arrowDef.holdMult ?? 1) * bracerMult * babyCostMult;
       a.stamina = Math.max(0, a.stamina - holdDrain * dt);
       a.staminaRegenDelay = STAMINA_REGEN_DELAY;
 
@@ -1523,7 +1572,8 @@ export class PhysicsWorld {
         a.poisonTick -= POISON_TICK_INTERVAL;
         const px = a.parts.torso.position.x;
         const py = a.parts.torso.position.y - 20 * a.scale;
-        const pDmg = Math.round(POISON_TICK_DMG * (a.equipment?.cloak ? 0.6 : 1) * 10) / 10;
+        const babyDmgMult = this.mode === 'solo' && this.soloPreset === 'baby' && a.id === 0 && a.poisonOwnerId !== 0 ? BABY_ENEMY_DMG_MULT : 1;
+        const pDmg = Math.round(POISON_TICK_DMG * (a.equipment?.cloak ? 0.6 : 1) * babyDmgMult * 10) / 10;
         this.events.push({
           e: 'poison',
           p: a.id,
@@ -1848,6 +1898,7 @@ export class PhysicsWorld {
           y: Math.round(y),
           kind: reason === 'explosion' ? 'blast' : reason || 'arrow',
           crit: false,
+          ff: Boolean(opts.friendlyFire),
         });
       }
     }
@@ -1889,15 +1940,20 @@ export class PhysicsWorld {
         }
         const baseBounty = isBoss ? getBossKillGold(this.wave) : getMinionKillGold(this.wave);
         const hsBonus = reason === 'headshot' ? HEADSHOT_BOUNTY : 0;
-        const totalBounty = baseBounty + hsBonus;
+        const goldMult = this.soloPreset === 'baby' ? BABY_GOLD_MULT : 1;
+        const baseGold = Math.round(baseBounty * goldMult);
+        const hsGold = Math.round(hsBonus * goldMult);
+        const totalBounty = baseGold + hsGold;
         this.waveGoldEarned += totalBounty;
         this.events.push({
           e: 'gold_gain',
           p: 0,
           amt: totalBounty,
+          baseAmt: baseGold,
+          hsAmt: hsGold,
           reason: isBoss ? 'boss_kill' : reason === 'headshot' ? 'headshot_kill' : 'kill',
           x: Math.round(x),
-          y: Math.round(y),
+          y: Math.round(Math.min(y, WORLD_H - 70)),
         });
 
         // Clear enemy queue check: win wave only when all alive enemies are dead AND queue is empty
@@ -1908,7 +1964,13 @@ export class PhysicsWorld {
             p0.poisonTimer = 0;
             p0.burnTimer = 0;
             p0.electroTimer = 0;
-            this.soloCarryHp = clamp(p0.hp, 1, p0.stats.maxHp);
+            if (this.soloPreset === 'baby') {
+              p0.hp = p0.stats.maxHp;
+              p0.stamina = p0.stats.maxStamina;
+              this.soloCarryHp = p0.stats.maxHp;
+            } else {
+              this.soloCarryHp = clamp(p0.hp, 1, p0.stats.maxHp);
+            }
           }
           const label = reason === 'headshot' ? '爆头绝杀' : isBoss ? '击破BOSS' : '波次清空';
           this._finishRound(0, label, { skipKillInc: true });
@@ -1971,7 +2033,13 @@ export class PhysicsWorld {
           p0.poisonTimer = 0;
           p0.burnTimer = 0;
           p0.electroTimer = 0;
-          this.soloCarryHp = clamp(p0.hp, 1, p0.stats.maxHp);
+          if (this.soloPreset === 'baby') {
+            p0.hp = p0.stats.maxHp;
+            p0.stamina = p0.stats.maxStamina;
+            this.soloCarryHp = p0.stats.maxHp;
+          } else {
+            this.soloCarryHp = clamp(p0.hp, 1, p0.stats.maxHp);
+          }
         }
         this.events.push({
           e: 'round_win',
@@ -2133,11 +2201,22 @@ export class PhysicsWorld {
         }
       }
 
-      const zoneMult = isHead ? (arrow.headshotMult ?? 2.5) : isTorso ? 1.0 : 0.6;
+      let hsMult = arrow.headshotMult ?? 2.5;
+      if (this.mode === 'solo' && arrow.ownerId !== 0 && target.id === 0) {
+        if (this.soloPreset === 'baby') {
+          hsMult = Math.min(hsMult, BABY_ENEMY_HEADSHOT_CAP);
+        } else {
+          hsMult = Math.min(hsMult, arrow.ownerIsBoss ? STANDARD_BOSS_HEADSHOT_CAP : STANDARD_MINION_HEADSHOT_CAP);
+        }
+      }
+      const zoneMult = isHead ? hsMult : isTorso ? 1.0 : 0.6;
       const d = clamp(arrow.draw ?? 0, 0, 1);
       const dmgScale = 0.28 + 0.72 * Math.pow(d, 1.6);
       let dmg = (arrow.baseDamage ?? arrowDef.baseDamage) * dmgScale * zoneMult * (arrow.ownerDamageMult ?? 1);
       if (arrow.weak) dmg *= 0.45;
+      if (this.mode === 'solo' && this.soloPreset === 'baby' && target.id === 0 && arrow.ownerId !== 0) {
+        dmg *= BABY_ENEMY_DMG_MULT;
+      }
 
       // Greaves: -45% damage on limbs/lower legs (no jump height penalty)
       if ((isLeg || isArm) && target.equipment?.greaves) {
@@ -2245,13 +2324,26 @@ export class PhysicsWorld {
         });
       }
 
+      const isFriendlyFire = this.mode === 'solo' && arrow.ownerId !== 0 && target.id !== 0 && arrow.ownerId !== target.id && target.alive;
       const reason = isHead && !helmetBlocked ? 'headshot' : arrow.type === 'mace' || arrow.type === 'axe' ? arrow.type : 'arrow';
-      const dealt = this._applyDamage(target, dmg, hitX, hitY, reason, { helmetBlocked });
+      const dealt = this._applyDamage(target, dmg, hitX, hitY, reason, { helmetBlocked, friendlyFire: isFriendlyFire });
+      if (isFriendlyFire && dealt > 0) {
+        this.events.push({
+          e: 'friendly_fire',
+          shooter: arrow.ownerId,
+          target: target.id,
+          dmg: Math.round(dmg),
+          headshot: Boolean(isHead && !helmetBlocked),
+          x: Math.round(hitX),
+          y: Math.round(hitY),
+        });
+      }
 
       // Arrow-specific on-hit effects
       if (arrow.type === 'poison' && target.alive) {
         target.poisonTimer = POISON_DURATION;
         target.poisonTick = 0;
+        target.poisonOwnerId = arrow.ownerId;
         this.events.push({
           e: 'poison',
           p: target.id,
@@ -2451,7 +2543,9 @@ export class PhysicsWorld {
       const d = Math.hypot(dx, dy);
       if (d < radius + 36) {
         const falloff = clamp(1 - d / (radius + 36), 0.15, 1);
-        const dmg = maxDmg * falloff * cloakDmgMult;
+        const babyExpMult = this.mode === 'solo' && this.soloPreset === 'baby' && a.id === 0 && opts.ownerId !== undefined && opts.ownerId !== 0 && opts.ownerId !== -1 ? BABY_ENEMY_DMG_MULT : 1;
+        const dmg = maxDmg * falloff * cloakDmgMult * babyExpMult;
+        const isFriendlyFire = this.mode === 'solo' && opts.ownerId > 0 && a.id !== 0 && a.id !== opts.ownerId && a.alive;
         if (a.alive) {
           this.events.push({
             e: 'blood_splat',
@@ -2464,7 +2558,18 @@ export class PhysicsWorld {
             count: 10,
             r: 7,
           });
-          this._applyDamage(a, dmg, a.parts.torso.position.x, a.parts.torso.position.y - 18, 'explosion');
+          const dealt = this._applyDamage(a, dmg, a.parts.torso.position.x, a.parts.torso.position.y - 18, 'explosion', { friendlyFire: isFriendlyFire });
+          if (isFriendlyFire && dealt > 0) {
+            this.events.push({
+              e: 'friendly_fire',
+              shooter: opts.ownerId,
+              target: a.id,
+              dmg: Math.round(dmg),
+              headshot: false,
+              x: Math.round(a.parts.torso.position.x),
+              y: Math.round(a.parts.torso.position.y - 18),
+            });
+          }
         }
         a.stunTimer = Math.max(a.stunTimer, stunMax * falloff * (a.isBoss ? 0.5 : 1));
         a.hitKnockbackTimer = Math.max(a.hitKnockbackTimer, a.isBoss ? 0.45 : 0.9);
@@ -2567,7 +2672,7 @@ export class PhysicsWorld {
         if (s.fuseElapsed >= TNT_FUSE_DURATION) {
           const [wx, wy] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
           this.stuckArrows.splice(i, 1);
-          this._triggerExplosion(wx, wy, TNT_EXPLOSION_RADIUS, TNT_MAX_DMG, TNT_MAX_FORCE, 0, { upForce: TNT_UP_FORCE, stunMax: TNT_STUN_MAX });
+          this._triggerExplosion(wx, wy, TNT_EXPLOSION_RADIUS, TNT_MAX_DMG, TNT_MAX_FORCE, 0, { upForce: TNT_UP_FORCE, stunMax: TNT_STUN_MAX, ownerId: s.ownerId });
         }
       } else if (s.type === 'cracker') {
         s.fuseElapsed += dt;
@@ -2585,6 +2690,7 @@ export class PhysicsWorld {
           for (const vxBase of spreads) {
             this.miniCrackers.push({
               id: this.nextMiniCrackerId++,
+              ownerId: s.ownerId,
               x: wx,
               y: wy - 8,
               vx: vxBase + (Math.random() - 0.5) * 1.4,
@@ -2608,11 +2714,13 @@ export class PhysicsWorld {
             target.hitKnockbackTimer = Math.max(target.hitKnockbackTimer, 0.9);
             const bootKb = target.equipment.boots ? 0.55 : 1;
             const cloakMult = target.equipment?.cloak ? 0.6 : 1;
-            const rawTick = CHAINSAW_TICK_DMG * cloakMult;
+            const babyMult = this.mode === 'solo' && this.soloPreset === 'baby' && target.id === 0 && s.ownerId !== 0 ? BABY_ENEMY_DMG_MULT : 1;
+            const rawTick = CHAINSAW_TICK_DMG * cloakMult * babyMult;
             const dmg =
               s.targetPart === 'torso'
                 ? this._mitigateChestplate(target, rawTick, wx, wy, false)
                 : rawTick;
+            const isFriendlyFire = this.mode === 'solo' && s.ownerId !== 0 && target.id !== 0 && s.ownerId !== target.id && target.alive;
             this.M.Body.applyForce(s.targetBody, { x: wx, y: wy }, {
               x: (Math.random() - 0.5) * 0.02 * bootKb * (target.isBoss ? 0.3 : 1),
               y: (-0.008 + (Math.random() - 0.5) * 0.012) * bootKb * (target.isBoss ? 0.3 : 1),
@@ -2635,7 +2743,18 @@ export class PhysicsWorld {
               count: 6,
               r: 5,
             });
-            this._applyDamage(target, dmg, wx, wy, 'chainsaw', { suppressHitEvent: true });
+            const dealt = this._applyDamage(target, dmg, wx, wy, 'chainsaw', { suppressHitEvent: true, friendlyFire: isFriendlyFire });
+            if (isFriendlyFire && dealt > 0) {
+              this.events.push({
+                e: 'friendly_fire',
+                shooter: s.ownerId,
+                target: target.id,
+                dmg: Math.round(dmg),
+                headshot: false,
+                x: Math.round(wx),
+                y: Math.round(wy),
+              });
+            }
           } else {
             this.events.push({
               e: 'chainsaw_tick',
@@ -2672,7 +2791,7 @@ export class PhysicsWorld {
 
       if (ck.fuse >= ck.fuseMax) {
         this.miniCrackers.splice(i, 1);
-        this._triggerExplosion(ck.x, ck.y, MINI_CRACKER_RADIUS, MINI_CRACKER_DMG, MINI_CRACKER_FORCE, 1, { upForce: -0.01, stunMax: 0.25 });
+        this._triggerExplosion(ck.x, ck.y, MINI_CRACKER_RADIUS, MINI_CRACKER_DMG, MINI_CRACKER_FORCE, 1, { upForce: -0.01, stunMax: 0.25, ownerId: ck.ownerId });
       } else if (ck.y > ABYSS_Y + 60) {
         this.miniCrackers.splice(i, 1);
       }
@@ -2967,11 +3086,13 @@ export class PhysicsWorld {
                 foe.hitKnockbackTimer = Math.max(foe.hitKnockbackTimer, foe.isBoss ? 0.45 : 0.9);
                 const bootKb = foe.equipment.boots ? 0.55 : 1;
                 const cloakMult = foe.equipment?.cloak ? 0.6 : 1;
-                const rawBurn = LASER_BURN_DMG * cloakMult;
+                const babyMult = this.mode === 'solo' && this.soloPreset === 'baby' && foe.id === 0 && arrow.ownerId !== 0 ? BABY_ENEMY_DMG_MULT : 1;
+                const rawBurn = LASER_BURN_DMG * cloakMult * babyMult;
                 const dmg =
                   partName === 'torso'
                     ? this._mitigateChestplate(foe, rawBurn, b.position.x, b.position.y, false)
                     : rawBurn;
+                const isFriendlyFire = this.mode === 'solo' && arrow.ownerId !== 0 && foe.id !== 0 && arrow.ownerId !== foe.id && foe.alive;
                 Body.applyForce(b, b.position, {
                   x: (b.position.x - ax) * 0.00018 * bootKb * (foe.isBoss ? 0.3 : 1),
                   y: -0.006 * bootKb * (foe.isBoss ? 0.3 : 1),
@@ -2983,9 +3104,21 @@ export class PhysicsWorld {
                   x: Math.round(b.position.x),
                   y: Math.round(b.position.y),
                 });
-                this._applyDamage(foe, dmg, b.position.x, b.position.y, 'laser', {
+                const dealt = this._applyDamage(foe, dmg, b.position.x, b.position.y, 'laser', {
                   suppressHitEvent: true,
+                  friendlyFire: isFriendlyFire,
                 });
+                if (isFriendlyFire && dealt > 0) {
+                  this.events.push({
+                    e: 'friendly_fire',
+                    shooter: arrow.ownerId,
+                    target: foe.id,
+                    dmg: Math.round(dmg),
+                    headshot: false,
+                    x: Math.round(b.position.x),
+                    y: Math.round(b.position.y),
+                  });
+                }
                 burned = true;
                 break;
               }
@@ -3219,13 +3352,16 @@ export class PhysicsWorld {
             y: Math.round(ap.y),
           });
           if (goldAmt > 0 && (!isSolo || arrow.ownerId === 0)) {
+            const finalGold = isSolo && this.soloPreset === 'baby'
+              ? Math.round(goldAmt * BABY_GOLD_MULT)
+              : goldAmt;
             this.events.push({
               e: 'gold_gain',
               p: arrow.ownerId,
-              amt: goldAmt,
+              amt: finalGold,
               reason: ap.type,
               x: Math.round(ap.x),
-              y: Math.round(ap.y),
+              y: Math.round(Math.min(ap.y, WORLD_H - 70)),
             });
           }
         }
@@ -3269,6 +3405,7 @@ export class PhysicsWorld {
       }
 
       ai.dodgeCd = Math.max(0, ai.dodgeCd - dt);
+      ai.jumpDodgeCd = Math.max(0, (ai.jumpDodgeCd || 0) - dt);
       ai.crouchTimer = Math.max(0, ai.crouchTimer - dt);
 
       // Get-up scramble if knocked down
@@ -3284,9 +3421,21 @@ export class PhysicsWorld {
             const dx = me.parts.torso.position.x - arrow.body.position.x;
             const dy = Math.abs(me.parts.torso.position.y - arrow.body.position.y);
             if (dx > 0 && dx < 290 && dy < 115 * me.scale) {
-              if (arrow.body.position.y < me.parts.torso.position.y - 8 * me.scale && Math.random() < 0.55) {
+              const isEarlyMinion = !me.isBoss && this.wave <= 3;
+              if (arrow.body.position.y < me.parts.torso.position.y - 8 * me.scale && Math.random() < (isEarlyMinion ? 0.45 : 0.55)) {
                 ai.crouchTimer = 0.5;
-                ai.dodgeCd = 0.9;
+                ai.dodgeCd = isEarlyMinion ? 1.1 : 0.9;
+              } else if (isEarlyMinion) {
+                if (ai.jumpDodgeCd <= 0 && me.stamina >= JUMP_COST + 18) {
+                  const jumpChance = this.wave === 1 ? 0.16 : this.wave === 2 ? 0.24 : 0.32;
+                  if (Math.random() < jumpChance) {
+                    this.jump(me.id);
+                    ai.jumpDodgeCd = 3.5 + Math.random() * 1.5;
+                  }
+                  ai.dodgeCd = 1.2;
+                } else {
+                  ai.dodgeCd = 0.9;
+                }
               } else if (me.stamina >= JUMP_COST + 18) {
                 this.jump(me.id);
                 ai.dodgeCd = me.isBoss ? 1.35 : 1.05;
@@ -3301,7 +3450,7 @@ export class PhysicsWorld {
       const px = me.parts.torso.position.x;
       const py = me.parts.torso.position.y;
       const plat = this._findPlatformNear(px, py + 84 * me.scale) || ai.homePlatform;
-      if (plat && Math.abs(px - plat.x) > plat.w * 0.31 && me.jumpCd <= 0 && me.stamina >= JUMP_COST + 10) {
+      if (plat && Math.abs(px - plat.x) > plat.w * 0.37 && me.jumpCd <= 0 && me.stamina >= JUMP_COST + 10) {
         this.jump(me.id);
       }
 
@@ -3472,9 +3621,8 @@ export class PhysicsWorld {
 
     // 3. Progressive wave spawning from enemyQueue onto open perches
     if (this.mode === 'solo' && this.winner === -1 && this.enemyQueue.length > 0) {
-      const waveCfg = getWaveConfig(this.wave, this.bossesKilled);
       const aliveEnemies = this.archers.filter((a) => a.id !== 0 && a.alive).length;
-      if (aliveEnemies < waveCfg.maxConcurrent) {
+      if (aliveEnemies < this.waveMaxConcurrent) {
         this.spawnTimer -= dt;
         if (this.spawnTimer <= 0) {
           this.spawnTimer = ENEMY_RESPAWN_DELAY;
@@ -3655,6 +3803,7 @@ export class PhysicsWorld {
       t: 'st',
       k: this.tick,
       md: this.mode,
+      sp: this.mode === 'solo' ? this.soloPreset : null,
       ai: this.arenaIndex,
       m: this.mapId,
       rd: this.round,
@@ -3672,6 +3821,7 @@ export class PhysicsWorld {
       mw: this.matchWinner,
       wr: this.winReason,
       sl: r2(this.slowMoFactor),
+      pl: this.mode === 'solo' ? this.wavePlatforms : null,
       xp: this.extraPlatforms || [],
       ls: lasers,
       ck: this.miniCrackers.map((ck) => [ck.id, r1(ck.x), r1(ck.y), r2(clamp(ck.fuse / ck.fuseMax, 0, 1))]),
@@ -3690,6 +3840,7 @@ export class PhysicsWorld {
           pw: r2(a.draw),
           rs: a.rapidStack,
           nc: a.nockCooldown > 0 ? 1 : 0,
+          mdr: this._isBabyP1(a) ? BABY_MIN_DRAW : MIN_DRAW,
           at: a.arrowType,
           hl: a.helmet,
           gd: Math.floor(a.gold || 0),

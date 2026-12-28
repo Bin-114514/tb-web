@@ -405,7 +405,7 @@ export class GameRenderer {
           if (this.settings.blood && !isBlast) {
             this._spawnBloodSpray(ev.x, ev.y, isCrit ? 12 : 7, isCrit ? 5.5 : 3.8, ev.x - (ev.dx || 0));
           }
-          if (ev.dmg > 0) {
+          if (ev.dmg > 0 && !ev.ff) {
             this.texts.push({
               x: ev.x + (Math.random() - 0.5) * 14,
               y: ev.y - 14,
@@ -540,14 +540,50 @@ export class GameRenderer {
         }
         case 'gold_gain': {
           this._spawnBurst(ev.x, ev.y, '#facc15', 10, 4.0);
+          const baseY = Math.min(ev.y, WORLD_H - 72);
+          if (ev.hsAmt > 0 && ev.baseAmt > 0) {
+            this.texts.push({
+              x: ev.x,
+              y: baseY - 34,
+              text: `+${ev.baseAmt}G`,
+              color: '#facc15',
+              size: 22,
+              life: 1.25,
+              maxLife: 1.25,
+            });
+            this.texts.push({
+              x: ev.x,
+              y: baseY - 58,
+              text: `+${ev.hsAmt}G 爆头`,
+              color: '#fef08a',
+              size: 17,
+              life: 1.38,
+              maxLife: 1.38,
+            });
+          } else {
+            const isBossKill = ev.reason === 'boss_kill';
+            this.texts.push({
+              x: ev.x,
+              y: baseY - 34,
+              text: `+${ev.amt || 10}G`,
+              color: '#facc15',
+              size: isBossKill ? 26 : 21,
+              life: isBossKill ? 1.4 : 1.2,
+              maxLife: isBossKill ? 1.4 : 1.2,
+            });
+          }
+          break;
+        }
+        case 'friendly_fire': {
+          this._spawnBurst(ev.x, ev.y, '#f59e0b', 10, 4.6);
           this.texts.push({
             x: ev.x,
-            y: ev.y - 34,
-            text: `+${ev.amt || 10}G`,
-            color: '#facc15',
-            size: 19,
-            life: 1.05,
-            maxLife: 1.05,
+            y: ev.y - (ev.headshot ? 48 : 30),
+            text: `误伤! -${Math.round(ev.dmg || 0)}`,
+            color: '#f59e0b',
+            size: 22,
+            life: 1.3,
+            maxLife: 1.3,
           });
           break;
         }
@@ -1239,9 +1275,11 @@ export class GameRenderer {
     ctx.translate(-this.cam.x, -this.cam.y);
 
     const arena = this._getArena(state);
-    const allPlatforms = state && Array.isArray(state.xp) && state.xp.length > 0
-      ? [...arena.platforms, ...state.xp]
-      : arena.platforms;
+    const allPlatforms = state && Array.isArray(state.pl) && state.pl.length > 0
+      ? state.pl
+      : (state && Array.isArray(state.xp) && state.xp.length > 0
+        ? [...arena.platforms, ...state.xp]
+        : arena.platforms);
     this.lastAllPlatforms = allPlatforms;
     this._drawPlatforms(ctx, { platforms: allPlatforms });
     this._drawPlatformDecals(ctx);
@@ -2841,7 +2879,8 @@ export class GameRenderer {
     const [tx, ty, ta] = archer.b[PART_INDEX.torso];
     const angle = drag.angle ?? drag.ang ?? 0;
     const realDraw = clamp(archer.pw || 0, 0, 1);
-    const readyToFire = realDraw >= MIN_DRAW;
+    const minDraw = typeof archer.mdr === 'number' ? archer.mdr : MIN_DRAW;
+    const readyToFire = realDraw >= minDraw;
     const inNock = Boolean(archer.nc);
     const rapidStack = archer.rs || 0;
     const sx = tx + Math.sin(ta) * 14 * scale + Math.cos(angle) * 34 * scale;

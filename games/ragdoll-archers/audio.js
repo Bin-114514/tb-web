@@ -292,6 +292,14 @@ export class SoundFX {
     this._tone('sine', 1318.5, 1318.5, 0.18, 0.1, 0.055);
   }
 
+  playFriendlyFire() {
+    if (!this._ready()) return;
+    // Lighthearted comedic bonk-boing cue when an enemy hits an ally
+    this._tone('triangle', 310, 560, 0.075, 0.13, 0, 0.004);
+    this._tone('triangle', 490, 220, 0.11, 0.11, 0.055, 0.005);
+    this._tone('sine', 740, 1020, 0.09, 0.075, 0.11, 0.004);
+  }
+
   playShopBuy() {
     this.playGoldCoin();
   }

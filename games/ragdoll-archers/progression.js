@@ -18,6 +18,18 @@ export const SOLO_WING_STAMINA = 80;
 export const SOLO_WING_GOLD = 30;
 export const MAX_EXTRA_LIVES = 2;
 
+export const SOLO_PRESETS = ['standard', 'baby'];
+export const BABY_BASE_PULL_RATE = 2.6;
+export const BABY_MIN_DRAW = 0.14;
+export const BABY_NOCK_COOLDOWN = 0.10;
+export const BABY_COST_MULT = 0.45;
+export const BABY_REGEN_MULT = 1.6;
+export const BABY_GOLD_MULT = 2.0;
+export const BABY_ENEMY_DMG_MULT = 0.70;
+export const BABY_ENEMY_HEADSHOT_CAP = 1.20;
+export const STANDARD_MINION_HEADSHOT_CAP = 1.40;
+export const STANDARD_BOSS_HEADSHOT_CAP = 1.55;
+
 export const SOLO_START_UNLOCKED_SLOTS = 3;
 export const SLOT_UNLOCK_COSTS = [100, 200, 350]; // indices 3, 4, 5 (slots 4, 5, 6)
 
@@ -126,8 +138,12 @@ export function isBossWaveNumber(wave) {
   return w >= 5 && w % 5 === 0;
 }
 
-export function getMaxConcurrentEnemies(bossesKilled = 0) {
-  return Math.min(4, 1 + Math.max(0, Math.floor(Number(bossesKilled) || 0)));
+export function getMaxConcurrentEnemies(wave = 1) {
+  const w = Math.max(1, Math.floor(Number(wave) || 1));
+  if (w <= 1) return 1;
+  if (w <= 3) return 2;
+  if (w <= 9) return 3;
+  return 4;
 }
 
 export function getMinionKillGold(wave = 1) {
@@ -139,25 +155,34 @@ export function getBossKillGold(wave = 5) {
   return 140 + 55 * tier;
 }
 
-export function getWaveConfig(wave = 1, bossesKilled = null) {
+export function getWaveConfig(wave = 1) {
   const w = Math.max(1, Math.floor(Number(wave) || 1));
-  const killed = bossesKilled === null ? Math.floor((w - 1) / 5) : Math.max(0, Math.floor(bossesKilled));
   const isBossWave = isBossWaveNumber(w);
-  const damageMult = r2(1 + 0.038 * (w - 1));
+  const damageMult =
+    w === 1 ? 0.78
+      : w === 2 ? 0.88
+        : w === 3 ? 0.96
+          : r2(1.05 + 0.038 * (w - 4));
   const aimErrorDeg = r1(Math.max(3.5, 13.0 - 0.5 * (w - 1)));
   const aimErrorRad = (aimErrorDeg * Math.PI) / 180;
-  const minionHp = w <= 15 ? 85 + 10 * w : 235 + 8 * (w - 15);
-  const maxConcurrent = getMaxConcurrentEnemies(killed);
+  const minionHp =
+    w === 1 ? 80
+      : w === 2 ? 95
+        : w === 3 ? 110
+          : w <= 15 ? 85 + 10 * w
+            : 235 + 8 * (w - 15);
+  const maxConcurrent = getMaxConcurrentEnemies(w);
 
   let minionCount = 0;
   if (isBossWave) {
-    if (w === 5) minionCount = 0;
-    else if (w === 10) minionCount = 1;
+    if (w === 5) minionCount = 1;
     else if (w <= 25) minionCount = 2;
     else minionCount = 3;
   } else if (w === 1) {
+    minionCount = 1;
+  } else if (w === 2) {
     minionCount = 2;
-  } else if (w <= 3) {
+  } else if (w <= 4) {
     minionCount = 3;
   } else if (w <= 7) {
     minionCount = 4;
@@ -320,25 +345,28 @@ export function getUpgradePrice(statId, currentLv = 0) {
   return Math.round((def.baseCost * Math.pow(def.rate, lv)) / 5) * 5;
 }
 
-export function computeSoloPlayerStats(upgrades = {}) {
+export function computeSoloPlayerStats(upgrades = {}, soloPreset = 'standard') {
   const lv = (id) => clamp(Math.floor(Number(upgrades?.[id]) || 0), 0, UPGRADE_DEFS[id].maxLv);
   const maxHpLv = lv('maxHp');
   const maxStLv = lv('maxStamina');
   const regenLv = lv('staminaRegen');
   const pullLv = lv('pullSpeed');
   const dmgLv = lv('bowDamage');
+  const isBaby = soloPreset === 'baby';
+  const basePull = isBaby ? BABY_BASE_PULL_RATE : BASE_PULL_RATE;
+  const baseRegen = isBaby ? STAMINA_REGEN_RATE * BABY_REGEN_MULT : STAMINA_REGEN_RATE;
 
   return {
     maxHp: MAX_HP + maxHpLv * 25,
     maxStamina: MAX_STAMINA + maxStLv * 20,
-    staminaRegenRate: r2(STAMINA_REGEN_RATE * (1 + 0.12 * regenLv)),
-    pullRate: r2(BASE_PULL_RATE * (1 + 0.10 * pullLv)),
+    staminaRegenRate: r2(baseRegen * (1 + 0.12 * regenLv)),
+    pullRate: r2(basePull * (1 + 0.10 * pullLv)),
     damageMult: r2(1 + 0.08 * dmgLv),
   };
 }
 
-export function formatUpgradeValue(statId, lv) {
-  const stats = computeSoloPlayerStats({ [statId]: lv });
+export function formatUpgradeValue(statId, lv, soloPreset = 'standard') {
+  const stats = computeSoloPlayerStats({ [statId]: lv }, soloPreset);
   switch (statId) {
     case 'maxHp':
       return `${stats.maxHp} HP`;
@@ -355,9 +383,9 @@ export function formatUpgradeValue(statId, lv) {
   }
 }
 
-export function createSoloProgression() {
+export function createSoloProgression(soloPreset = 'standard') {
   return {
-    unlockedSlots: SOLO_START_UNLOCKED_SLOTS,
+    unlockedSlots: soloPreset === 'baby' ? 6 : SOLO_START_UNLOCKED_SLOTS,
     extraLives: 0,
     livesBought: 0,
     bandageBoughtWave: -1,
@@ -423,7 +451,7 @@ export function unlockSoloArrowSlot(econ, prog) {
   return { ok: true, cost, unlockedSlots: prog.unlockedSlots };
 }
 
-export function buySoloUpgrade(econ, prog, statId) {
+export function buySoloUpgrade(econ, prog, statId, soloPreset = 'standard') {
   if (!econ || !prog || !UPGRADE_DEFS[statId]) return { ok: false };
   const def = UPGRADE_DEFS[statId];
   const curLv = prog.upgrades[statId] || 0;
@@ -432,7 +460,7 @@ export function buySoloUpgrade(econ, prog, statId) {
   if (cost === null || (econ.gold[0] || 0) < cost) return { ok: false };
   econ.gold[0] -= cost;
   prog.upgrades[statId] = curLv + 1;
-  const stats = computeSoloPlayerStats(prog.upgrades);
+  const stats = computeSoloPlayerStats(prog.upgrades, soloPreset);
   return {
     ok: true,
     cost,
