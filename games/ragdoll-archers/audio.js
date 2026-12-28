@@ -201,6 +201,19 @@ export class SoundFX {
       return;
     }
 
+    if (arrowId === 'siege_bolt') {
+      this._tone('sawtooth', 120, 42, 0.24, 0.2);
+      this._tone('triangle', 240, 68, 0.19, 0.14, 0.01);
+      this._noise('lowpass', 780, 260, 0.22, 0.16, 0, 1.1);
+      return;
+    }
+
+    if (arrowId === 'cracker') {
+      this._tone('triangle', 210, 82, 0.16, 0.14);
+      this._noise('bandpass', 2200, 1300, 0.15, 0.08, 0.015, 1.6);
+      return;
+    }
+
     if (arrowId === 'poison') {
       this._tone('triangle', 210, 74, 0.14, 0.13);
       this._noise('bandpass', 1900, 950, 0.14, 0.07, 0, 1.8);
@@ -217,6 +230,37 @@ export class SoundFX {
     this._tone('triangle', 540, 260, 0.09, 0.14);
     this._tone('sine', 1320, 880, 0.11, 0.09, 0.006);
     this._noise('highpass', 2400, 1200, 0.06, 0.09, 0, 2.4);
+  }
+
+  playShieldBlock() {
+    if (!this._ready()) return;
+    this._tone('triangle', 760, 320, 0.13, 0.18);
+    this._tone('sine', 1520, 980, 0.16, 0.11, 0.004);
+    this._noise('bandpass', 2600, 1200, 0.09, 0.12, 0, 2.6);
+  }
+
+  playSniperLock() {
+    if (!this._ready()) return;
+    this._tone('sine', 960, 1420, 0.16, 0.09, 0);
+    this._tone('square', 1420, 1420, 0.08, 0.04, 0.18);
+    this._tone('sine', 1680, 1980, 0.14, 0.08, 0.34);
+  }
+
+  playCrackerPop() {
+    if (!this._ready()) return;
+    this._tone('square', 320, 90, 0.08, 0.12, 0);
+    this._noise('bandpass', 1900, 620, 0.11, 0.13, 0, 1.3);
+    this._tone('sine', 240, 58, 0.12, 0.1, 0.04);
+  }
+
+  playRevive() {
+    if (!this._ready()) return;
+    const notes = [392, 523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((f, i) => {
+      this._tone('triangle', f, f * 1.01, 0.34, 0.11, i * 0.06);
+      this._tone('sine', f * 0.5, f * 0.5, 0.38, 0.06, i * 0.06);
+    });
+    this._noise('bandpass', 900, 2600, 0.35, 0.06, 0.02, 1.6);
   }
 
   playHelmetKnock() {

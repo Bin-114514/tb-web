@@ -32,6 +32,18 @@
           </div>
         </div>
         <div class="solo-pill hidden" id="soloMeta">WAVE 1 · 击杀 0</div>
+        <div class="boss-hud-bar hidden" id="bossHudBar" aria-label="Boss 血量">
+          <div class="boss-hud-head">
+            <span class="boss-hud-name" id="bossHudName">巨像重弓王</span>
+            <span class="boss-hud-hp-text" id="bossHudHpText">290 / 290</span>
+          </div>
+          <div class="boss-hud-track">
+            <div class="boss-hud-fill" id="bossHudHpFill" style="width:100%"></div>
+          </div>
+          <div class="boss-hud-shield-track hidden" id="bossHudShieldWrap">
+            <div class="boss-hud-shield-fill" id="bossHudShieldFill" style="width:100%"></div>
+          </div>
+        </div>
       </div>
 
       <div class="top-right-actions hidden" id="topRightActions">
@@ -75,7 +87,10 @@
           </div>
           <div class="hud-equip-row">
             <div class="equip-strip" id="p1EquipStrip" aria-label="P1 装备状态"></div>
-            <span class="gold-badge" id="p1GoldText">20G</span>
+            <div class="hud-right-badges">
+              <span class="lives-badge hidden" id="p1LivesBadge" title="额外复活命"></span>
+              <span class="gold-badge" id="p1GoldText">20G</span>
+            </div>
           </div>
         </div>
 
@@ -254,10 +269,19 @@
 
           <div class="shop-income hidden" id="shopIncomeBanner"></div>
 
-          <div class="shop-grid" id="shopGrid"></div>
+          <div class="shop-tabs hidden" id="shopTabs" role="tablist" aria-label="商店分页">
+            <button type="button" class="shop-tab active" data-shop-tab="gear" role="tab" aria-selected="true">装备与补给</button>
+            <button type="button" class="shop-tab" data-shop-tab="stats" role="tab" aria-selected="false">永久属性强化</button>
+          </div>
+
+          <div class="shop-body" id="shopBody">
+            <div class="shop-solo-supplies hidden" id="shopSoloSupplies"></div>
+            <div class="shop-grid" id="shopGrid"></div>
+            <div class="shop-stats-panel hidden" id="shopStatsPanel"></div>
+          </div>
 
           <div class="shop-footer">
-            <span class="shop-hint" id="shopHint">存活保留未碎装备 · 胸甲受损可 30G 半价修复</span>
+            <span class="shop-hint" id="shopHint">存活保留未碎装备 · 胸甲30G / 臂甲护盾35G修复</span>
             <button type="button" class="btn primary" id="btnShopReady">准备就绪 (Ready)</button>
           </div>
         </div>

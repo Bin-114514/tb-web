@@ -14,7 +14,17 @@ import {
   ARENAS,
   arrowSpeedFromPower,
 } from './arrows.js';
-import { CHESTPLATE_MAX_DURABILITY } from './equipment.js';
+import { CHESTPLATE_MAX_DURABILITY, BUCKLER_MAX_DURABILITY } from './equipment.js';
+import {
+  BOSS_ARROWS,
+  drawBossHeadDecor,
+  drawBossTorsoDecor,
+  drawTowerShield,
+  drawSiegeCrossbow,
+  drawBossProjectile,
+  drawMiniCracker,
+  drawSniperLaserSight,
+} from './bosses.js';
 
 const PART_INDEX = Object.fromEntries(PART_NAMES.map((n, i) => [n, i]));
 
@@ -566,6 +576,91 @@ export class GameRenderer {
           this._addShake(3.2);
           break;
         }
+        case 'shield_block': {
+          this._spawnBurst(ev.x, ev.y, '#e2e8f0', 11, 5.6);
+          this._spawnBurst(ev.x, ev.y, '#38bdf8', 6, 4.4);
+          this.particles.push({
+            kind: 'ring',
+            x: ev.x,
+            y: ev.y,
+            r: 5,
+            maxR: 32,
+            color: '#38bdf8',
+            life: 0.2,
+            maxLife: 0.2,
+          });
+          this.texts.push({
+            x: ev.x,
+            y: ev.y - 24,
+            text: '格挡!',
+            color: '#bae6fd',
+            size: 16,
+            life: 0.62,
+            maxLife: 0.62,
+          });
+          this._addShake(3.6);
+          break;
+        }
+        case 'sniper_lock': {
+          this._spawnBurst(ev.x, ev.y, '#ff2a55', 8, 3.8);
+          this.particles.push({
+            kind: 'ring',
+            x: ev.x,
+            y: ev.y,
+            r: 18,
+            maxR: 48,
+            color: '#ff2a55',
+            life: 0.34,
+            maxLife: 0.34,
+          });
+          break;
+        }
+        case 'cracker_pop': {
+          this._spawnBurst(ev.x, ev.y, '#f59e0b', 14, 5.8);
+          this._spawnBurst(ev.x, ev.y, '#ef4444', 8, 4.4);
+          this._addShake(4.8);
+          break;
+        }
+        case 'boss_summon': {
+          this._spawnBurst(ev.x, ev.y, '#f59e0b', 12, 4.6);
+          this.particles.push({
+            kind: 'ring',
+            x: ev.x,
+            y: ev.y,
+            r: 10,
+            maxR: 54,
+            color: '#fb923c',
+            life: 0.36,
+            maxLife: 0.36,
+          });
+          break;
+        }
+        case 'player_revive': {
+          this._spawnBurst(ev.x, ev.y, '#fef08a', 24, 7.2);
+          this._spawnBurst(ev.x, ev.y, '#38bdf8', 16, 5.8);
+          this.particles.push({
+            kind: 'ring',
+            x: ev.x,
+            y: ev.y,
+            r: 12,
+            maxR: 120,
+            color: '#fde047',
+            life: 0.5,
+            maxLife: 0.5,
+          });
+          this.banner = {
+            text: 'REVIVED!',
+            sub: `消耗1条复活命 · 恢复至 ${ev.hp || 60} HP`,
+            x: WORLD_W * 0.5,
+            y: 195,
+            color: '#fef08a',
+            life: 1.5,
+            maxLife: 1.5,
+          };
+          this.hitFlash = 0.3;
+          this._addShake(9);
+          break;
+        }
         case 'poison': {
           for (let i = 0; i < 4; i++) {
             const life = 0.55 + Math.random() * 0.45;
@@ -721,16 +816,16 @@ export class GameRenderer {
         case 'apple': {
           const k = ev.kind || 'red_apple';
           let col = '#f87171';
-          let label = '+30 HP';
+          let label = `+${ev.heal || 30} HP`;
           if (k === 'green_apple' || k === 'green') {
             col = '#4ade80';
-            label = '+30 体力';
+            label = `+${ev.stam || 30} 体力`;
           } else if (k === 'gold_apple' || k === 'gold') {
             col = '#facc15';
-            label = '+30 HP & 体力';
+            label = `+${ev.heal || 30} HP & 体力`;
           } else if (k === 'wing_apple' || k === 'wing') {
             col = '#fef08a';
-            label = '羽翼苹果! 满体力';
+            label = ev.extraLife ? `+${ev.heal || 80}HP & +1复活命!` : `+${ev.heal || 80}HP & 体力`;
           }
           this._spawnBurst(ev.x, ev.y, col, 14, 4.8);
           this.particles.push({ kind: 'ring', x: ev.x, y: ev.y, r: 6, maxR: 40, color: col, life: 0.3, maxLife: 0.3 });
@@ -751,13 +846,13 @@ export class GameRenderer {
         }
         case 'boss_spawn': {
           this.banner = {
-            text: 'GIANT BOSS!',
-            sub: '巨型黄金守卫降临',
+            text: ev.name || 'BOSS!',
+            sub: ev.sub || '巨型守卫降临',
             x: WORLD_W * 0.5,
             y: 170,
-            color: '#facc15',
-            life: 2.0,
-            maxLife: 2.0,
+            color: ev.accent || '#facc15',
+            life: 2.2,
+            maxLife: 2.2,
           };
           this._addShake(9);
           break;
@@ -832,8 +927,9 @@ export class GameRenderer {
   }
 
   _stampDecalNear(x, y, r = 6) {
-    const arena = ARENAS[this.lastArenaIndex] || ARENAS[0];
-    for (const plat of arena.platforms) {
+    const plats = this.lastAllPlatforms || (ARENAS[this.lastArenaIndex] || ARENAS[0]).platforms;
+    for (const plat of plats) {
+      if (plat.isParapet) continue;
       const top = plat.y - plat.h * 0.5;
       if (x >= plat.x - plat.w * 0.5 + 4 && x <= plat.x + plat.w * 0.5 - 4 && Math.abs(y - top) < 38) {
         this._addPlatformDecal(x, top, r);
@@ -981,6 +1077,7 @@ export class GameRenderer {
 
     // Update particles & blood droplets landing on stone tops
     const arena = this._getArena(state);
+    const decalPlats = this.lastAllPlatforms || arena.platforms;
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i];
       pt.life -= safeDt;
@@ -995,7 +1092,8 @@ export class GameRenderer {
         pt.vy += pt.kind === 'blood_drop' ? 0.24 : 0.16;
 
         if (pt.kind === 'blood_drop' && pt.vy > 0) {
-          for (const plat of arena.platforms) {
+          for (const plat of decalPlats) {
+            if (plat.isParapet) continue;
             const top = plat.y - plat.h * 0.5;
             if (pt.x >= plat.x - plat.w * 0.5 + 3 && pt.x <= plat.x + plat.w * 0.5 - 3 && prevY <= top && pt.y >= top) {
               this._addPlatformDecal(pt.x, top, pt.r * 2.4);
@@ -1141,16 +1239,34 @@ export class GameRenderer {
     ctx.translate(-this.cam.x, -this.cam.y);
 
     const arena = this._getArena(state);
-    this._drawPlatforms(ctx, arena);
+    const allPlatforms = state && Array.isArray(state.xp) && state.xp.length > 0
+      ? [...arena.platforms, ...state.xp]
+      : arena.platforms;
+    this.lastAllPlatforms = allPlatforms;
+    this._drawPlatforms(ctx, { platforms: allPlatforms });
     this._drawPlatformDecals(ctx);
 
     if (state) {
-      // Micro HP/Stamina strips tucked subtly beneath each archer's home platform
-      this._drawPlatformMicroBars(ctx, arena, state.p);
+      // Micro HP/Stamina strips tucked subtly beneath each living archer's platform
+      this._drawPlatformMicroBars(ctx, { platforms: allPlatforms }, state.p);
+
+      // Boss #3 Sniper crimson laser sight telegraph
+      if (state.ls && state.ls.length > 0) {
+        for (const ls of state.ls) {
+          drawSniperLaserSight(ctx, ls[0], ls[1], ls[2], ls[3], ls[4] || 0, this.time);
+        }
+      }
 
       // Pickups & floating bombs
       if (state.ap) {
         for (const ap of state.ap) this._drawPickup(ctx, ap[1], ap[2], ap[3], ap[4]);
+      }
+
+      // Bouncing mini-crackers (Boss #5 Pyro Fiend)
+      if (state.ck && state.ck.length > 0) {
+        for (const ck of state.ck) {
+          drawMiniCracker(ctx, ck[1], ck[2], ck[3] || 0, this.time);
+        }
       }
 
       // Motion trails behind flying arrows
@@ -1173,7 +1289,7 @@ export class GameRenderer {
       if (state.p) {
         for (let i = 0; i < state.p.length; i++) {
           const p = state.p[i];
-          const isBoss = i === 1 && (p.sc || 1) > 1.2;
+          const isBoss = Boolean(p.bo) || (i > 0 && (p.sc || 1) > 1.2);
           const palette = i === 0 ? PALETTE_P1 : isBoss ? PALETTE_BOSS : PALETTE_P2;
           this._drawArcher(ctx, p, i, palette);
         }
@@ -1501,26 +1617,34 @@ export class GameRenderer {
   }
 
   _drawPlatformMicroBars(ctx, arena, players) {
-    if (!arena || !arena.spawns || !players) return;
+    if (!arena || !arena.platforms || !players) return;
+    const usedPlatCounts = new Map();
     for (let i = 0; i < players.length; i++) {
       const p = players[i];
-      if (!p || !p.al) continue;
-      const sp = arena.spawns[i];
-      if (!sp) continue;
+      if (!p || !p.al || !p.b) continue;
+      const [tx, ty] = p.b[PART_INDEX.torso];
 
-      // Find nearest stone platform under spawn
+      // Find stone platform directly under this archer's torso
       let best = null;
-      let minD = 220;
+      let minScore = 240;
       for (const plat of arena.platforms) {
-        if (plat.kind === 'pillar') continue;
-        const d = Math.abs(plat.x - sp.x);
-        if (d < minD) { minD = d; best = plat; }
+        if (plat.isParapet) continue;
+        const top = plat.y - plat.h * 0.5;
+        const dx = Math.abs(plat.x - tx);
+        const dy = top - ty;
+        if (dx <= plat.w * 0.65 && dy > -10 && dy < 150) {
+          const sc = dx + Math.abs(dy - 80) * 0.5;
+          if (sc < minScore) { minScore = sc; best = plat; }
+        }
       }
       if (!best) continue;
 
-      const bw = Math.min(82, best.w * 0.56);
+      const slotOff = usedPlatCounts.get(best) || 0;
+      usedPlatCounts.set(best, slotOff + 1);
+
+      const bw = Math.min(82, best.w * 0.62);
       const bx = best.x - bw * 0.5;
-      const by = best.y + 6;
+      const by = best.y + 6 + slotOff * 12;
       const hpRatio = clamp(p.hp / (p.mh || 100), 0, 1);
       const stRatio = clamp(p.st / (p.ms || 100), 0, 1);
 
@@ -1530,7 +1654,7 @@ export class GameRenderer {
       ctx.roundRect(bx - 1, by - 1, bw + 2, 5, 2.5);
       ctx.fill();
 
-      ctx.fillStyle = i === 0 ? 'rgba(248, 113, 113, 0.82)' : (p.sc || 1) > 1.2 ? 'rgba(250, 204, 21, 0.85)' : 'rgba(248, 113, 113, 0.82)';
+      ctx.fillStyle = i === 0 ? 'rgba(248, 113, 113, 0.82)' : p.bo ? 'rgba(250, 204, 21, 0.85)' : 'rgba(248, 113, 113, 0.82)';
       ctx.beginPath();
       ctx.roundRect(bx, by, bw * hpRatio, 3, 2);
       ctx.fill();
@@ -1577,18 +1701,29 @@ export class GameRenderer {
     if (!p || !p.b) return;
     const b = p.b;
     const scale = p.sc || 1;
-    const isBoss = scale > 1.2;
+    const isBoss = Boolean(p.bo) || scale > 1.2;
+    const bossKey = p.bk || '';
+    const fadeAlpha = p.fa !== undefined ? clamp(p.fa, 0, 1) : 1;
+    if (fadeAlpha <= 0.01) return;
+
+    ctx.save();
+    if (fadeAlpha < 0.99) ctx.globalAlpha = fadeAlpha;
 
     const frontFill = p.al ? (p.ps > 0 ? '#dcfce7' : '#f1f5f9') : '#94a3b8';
     const backFill = p.al ? (p.ps > 0 ? '#bbf7d0' : '#cbd5e1') : '#64748b';
     const outline = p.el > 0 ? '#38bdf8' : '#1e293b';
     const outlineW = 2.2 * Math.max(1, scale * 0.9);
-    const eq = p.eq || [p.hl || 0, 0, 0, 0, 0, 0];
+    const eq = p.eq || [p.hl || 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     const hasChestplate = Boolean(eq[1] && eq[2] > 0);
     const chestRatio = clamp((eq[2] || 0) / CHESTPLATE_MAX_DURABILITY, 0, 1);
     const hasBoots = Boolean(eq[3]);
     const hasBracers = Boolean(eq[4]);
     const hasLongbow = Boolean(eq[5]);
+    const hasBuckler = Boolean(eq[6] && eq[7] > 0);
+    const bucklerRatio = clamp((eq[7] || 0) / BUCKLER_MAX_DURABILITY, 0, 1);
+    const hasGreaves = Boolean(eq[8]);
+    const hasCloak = Boolean(eq[9]);
+    const hasVisor = Boolean(eq[10]);
 
     const drawLeg = (idx, col) => {
       const [x, y, a] = b[idx];
@@ -1599,10 +1734,11 @@ export class GameRenderer {
       this._drawCapsule(ctx, x, y, a, 22 * scale, 8.8 * scale, col, outline, outlineW);
     };
 
-    // Subtle ground contact shadow if near a platform
+    // Subtle ground contact shadow if near any active platform
     const [tx, ty, ta] = b[PART_INDEX.torso];
-    const arena = ARENAS[this.lastArenaIndex] || ARENAS[0];
-    for (const plat of arena.platforms) {
+    const shadowPlats = this.lastAllPlatforms || (ARENAS[this.lastArenaIndex] || ARENAS[0]).platforms;
+    for (const plat of shadowPlats) {
+      if (plat.isParapet) continue;
       const top = plat.y - plat.h * 0.5;
       if (tx >= plat.x - plat.w * 0.5 && tx <= plat.x + plat.w * 0.5 && ty < top && top - ty < 110 * scale) {
         const alpha = clamp(1 - (top - ty - 55 * scale) / (65 * scale), 0.1, 0.36);
@@ -1614,6 +1750,23 @@ export class GameRenderer {
       }
     }
 
+    // Invulnerability golden shield ring after revive
+    if (p.iv && p.al) {
+      const pulse = 0.5 + Math.sin(this.time * 18) * 0.25;
+      ctx.save();
+      ctx.strokeStyle = `rgba(250, 204, 21, ${pulse})`;
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(tx, ty - 6, 48 * scale, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Blast Cloak behind torso (3-segment swaying geometric dark slate short cape)
+    if (hasCloak) {
+      this._drawCloak(ctx, tx, ty, ta, scale, p.f || 1, playerIdx);
+    }
+
     // Back limbs + equipment
     drawArm(PART_INDEX.upperArmB, backFill);
     drawArm(PART_INDEX.lowerArmB, backFill);
@@ -1623,20 +1776,31 @@ export class GameRenderer {
     }
     drawLeg(PART_INDEX.thighL, backFill);
     drawLeg(PART_INDEX.calfL, backFill);
+    if (hasGreaves) {
+      const [lx, ly, la] = b[PART_INDEX.calfL];
+      this._drawGreave(ctx, lx, ly, la, scale, p.f || 1);
+    }
     if (hasBoots) {
       const [lx, ly, la] = b[PART_INDEX.calfL];
       this._drawBoot(ctx, lx, ly, la, scale, p.f || 1);
     }
 
-    // Torso + Knight Chestplate
+    // Torso + Knight Chestplate + Boss Torso Decor (Pyro ember diamond)
     this._drawCapsule(ctx, tx, ty, ta + Math.PI * 0.5, 38 * scale, 19 * scale, frontFill, outline, outlineW);
     if (hasChestplate) {
       this._drawChestplate(ctx, tx, ty, ta, scale, chestRatio);
     }
+    if (bossKey) {
+      drawBossTorsoDecor(ctx, bossKey, tx, ty, ta, scale, this.time);
+    }
 
-    // Front leg + Heavy Boot
+    // Front leg + Iron Greave + Heavy Boot
     drawLeg(PART_INDEX.thighR, frontFill);
     drawLeg(PART_INDEX.calfR, frontFill);
+    if (hasGreaves) {
+      const [rx, ry, ra] = b[PART_INDEX.calfR];
+      this._drawGreave(ctx, rx, ry, ra, scale, p.f || 1);
+    }
     if (hasBoots) {
       const [rx, ry, ra] = b[PART_INDEX.calfR];
       this._drawBoot(ctx, rx, ry, ra, scale, p.f || 1);
@@ -1682,7 +1846,6 @@ export class GameRenderer {
       ctx.fillStyle = '#0f172a';
       ctx.beginPath();
       if (p.am) {
-        // Focused narrowed eye while aiming
         ctx.ellipse(ex, ey, 2.7 * scale, 1.9 * scale, 0, 0, Math.PI * 2);
       } else {
         ctx.arc(ex, ey, 2.4 * scale, 0, Math.PI * 2);
@@ -1700,9 +1863,19 @@ export class GameRenderer {
       ctx.stroke();
     }
 
-    // Removable metal helmet when p.hl > 0
-    if (p.hl > 0) {
+    // Removable metal helmet when p.hl > 0 (or Colossus horned crown)
+    if (bossKey === 'colossus' && p.hl > 0) {
+      drawBossHeadDecor(ctx, 'colossus', headR * 1.15, p.f || 1);
+    } else if (p.hl > 0) {
       this._drawHelmetShape(ctx, 0, -2.2 * scale, headR * 1.12, p.f || 1, isBoss, p.hl === 1 && isBoss);
+    }
+    if (bossKey === 'sniper' || bossKey === 'pyro') {
+      drawBossHeadDecor(ctx, bossKey, headR * 1.08, p.f || 1);
+    }
+
+    // Tactical cyan visor across eye line (can coexist with Iron Helmet!)
+    if (hasVisor && p.al) {
+      this._drawVisor(ctx, p.f || 1, headR, scale);
     }
     ctx.restore();
 
@@ -1716,7 +1889,7 @@ export class GameRenderer {
         ctx.translate(bx, by);
         ctx.rotate(ba);
         ctx.fillStyle = dec.color;
-        ctx.globalAlpha = 0.85;
+        ctx.globalAlpha = 0.85 * fadeAlpha;
         ctx.beginPath();
         ctx.arc(dec.lx, dec.ly, dec.r, 0, Math.PI * 2);
         ctx.fill();
@@ -1724,12 +1897,21 @@ export class GameRenderer {
       }
     }
 
-    // Front arm + Agile Bracer
+    // Front arm + Agile Bracer + Arm Buckler
     drawArm(PART_INDEX.upperArmF, frontFill);
     drawArm(PART_INDEX.lowerArmF, frontFill);
     if (hasBracers) {
       const [fx, fy, fa] = b[PART_INDEX.lowerArmF];
       this._drawBracer(ctx, fx, fy, fa, scale);
+    }
+    if (hasBuckler) {
+      const [fx, fy, fa] = b[PART_INDEX.upperArmF];
+      this._drawBuckler(ctx, fx, fy, fa, scale, p.f || 1, bucklerRatio);
+    }
+
+    // Boss #2 independent Tower Shield
+    if (p.sb && Array.isArray(p.sb)) {
+      drawTowerShield(ctx, p.sb[0], p.sb[1], p.sb[2], p.sb[3], p.sb[4], p.sb[5]);
     }
 
     // Subtle exhausted sweat bead
@@ -1741,13 +1923,130 @@ export class GameRenderer {
       ctx.fill();
     }
 
-    // Bow & nocked arrow (strictly follows authoritative real draw p.pw)
+    // Bow / Siege Crossbow & nocked arrow
     if (p.al) {
       const shX = tx + Math.sin(ta) * 14 * scale;
       const shY = ty - Math.cos(ta) * 14 * scale;
       const draw = p.am ? clamp(p.pw || 0, 0, 1) : 0;
-      this._drawBow(ctx, shX, shY, p.ag || 0, draw, p.at || 'default', !!p.am, scale, hasLongbow);
+      if (bossKey === 'siege') {
+        drawSiegeCrossbow(ctx, shX, shY, p.ag || 0, draw, p.cg || 0, scale, !!p.am);
+      } else {
+        this._drawBow(ctx, shX, shY, p.ag || 0, draw, p.at || 'default', !!p.am, scale, hasLongbow);
+      }
     }
+
+    ctx.restore();
+  }
+
+  _drawCloak(ctx, tx, ty, ta, scale = 1, facing = 1, seed = 0) {
+    ctx.save();
+    ctx.translate(tx, ty - 18 * scale);
+    ctx.rotate(ta * 0.5);
+    const sway1 = Math.sin(this.time * 4.2 + seed) * 5 * scale;
+    const sway2 = Math.sin(this.time * 4.2 + seed - 0.9) * 9 * scale;
+    const dir = -facing;
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2 * scale;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(dir * 6 * scale, 0);
+    ctx.lineTo(dir * (18 * scale) + sway1 * 0.4, 18 * scale);
+    ctx.lineTo(dir * (24 * scale) + sway2, 42 * scale);
+    ctx.lineTo(dir * (11 * scale) + sway2 * 0.7, 36 * scale);
+    ctx.lineTo(dir * (2 * scale) + sway1 * 0.5, 42 * scale);
+    ctx.lineTo(0, 6 * scale);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.4 * scale;
+    ctx.beginPath();
+    ctx.moveTo(dir * 9 * scale, 4 * scale);
+    ctx.lineTo(dir * 16 * scale + sway2 * 0.75, 34 * scale);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _drawGreave(ctx, x, y, angle, scale = 1, facing = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.scale(facing, 1);
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.6 * scale;
+    ctx.beginPath();
+    ctx.roundRect(-5.5 * scale, -10 * scale, 11.5 * scale, 22 * scale, [3 * scale, 4 * scale, 2 * scale, 2 * scale]);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 1.3 * scale;
+    ctx.beginPath();
+    ctx.moveTo(2.5 * scale, -7 * scale);
+    ctx.lineTo(2.5 * scale, 9 * scale);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  _drawBuckler(ctx, x, y, angle, scale = 1, facing = 1, durRatio = 1) {
+    ctx.save();
+    ctx.translate(x + facing * 7 * scale, y + 1 * scale);
+    ctx.rotate(angle * 0.35 + facing * -0.25);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.9 * scale;
+    ctx.beginPath();
+    ctx.moveTo(-6 * scale, -14 * scale);
+    ctx.lineTo(7 * scale, -10 * scale);
+    ctx.lineTo(8 * scale, 10 * scale);
+    ctx.lineTo(-4 * scale, 14 * scale);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(-3 * scale, -9 * scale, 4.5 * scale, 18 * scale);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(2.5 * scale, 0, 2.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (durRatio < 0.5) {
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.6 * scale;
+      ctx.beginPath();
+      ctx.moveTo(-3 * scale, -8 * scale);
+      ctx.lineTo(2 * scale, 0);
+      ctx.lineTo(5 * scale, 8 * scale);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  _drawVisor(ctx, facing = 1, headR = 14.5, scale = 1) {
+    ctx.save();
+    ctx.scale(facing, 1);
+    const y = -1.2 * scale;
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.25)';
+    ctx.fillRect(-headR * 0.2, y - 3.6 * scale, headR * 1.32, 7.2 * scale);
+
+    ctx.fillStyle = '#22d3ee';
+    ctx.strokeStyle = '#083344';
+    ctx.lineWidth = 1 * scale;
+    ctx.beginPath();
+    ctx.roundRect(0.5 * scale, y - 2.1 * scale, headR * 1.05, 4.2 * scale, 2 * scale);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ecfeff';
+    ctx.fillRect(2.2 * scale, y - 1.1 * scale, headR * 0.55, 1.3 * scale);
+    ctx.restore();
   }
 
   _drawChestplate(ctx, tx, ty, ta, scale = 1, durRatio = 1) {
@@ -2021,7 +2320,7 @@ export class GameRenderer {
     for (const tr of this.trails.values()) {
       const pts = tr.points;
       if (pts.length < 2) continue;
-      const meta = ARROWS[tr.type] || ARROWS.default;
+      const meta = ARROWS[tr.type] || BOSS_ARROWS[tr.type] || ARROWS.default;
       const baseColor = meta ? meta.trailColor : 'rgba(248,250,252,0.45)';
       const alphaScale = clamp(tr.life / 0.25, 0, 1);
 
@@ -2049,6 +2348,16 @@ export class GameRenderer {
       isFlying = false,
       isStuck = false,
     } = opts;
+
+    if (type === 'siege_bolt' || type === 'cracker') {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      drawBossProjectile(ctx, type, { scale, fuseRatio }, this.time);
+      ctx.restore();
+      return;
+    }
 
     const id = ARROWS[type] ? type : 'default';
     ctx.save();
@@ -2608,7 +2917,8 @@ export class GameRenderer {
     const gTick = GRAVITY_Y * GRAVITY_SCALE * DT_MS * DT_MS;
     const damp = 1 - ARROW_AIR_FRICTION;
 
-    const dotCount = Math.max(4, Math.round(4 + realDraw * 12));
+    const hasVisor = Boolean(archer.eq?.[10]);
+    const dotCount = Math.round(Math.max(4, Math.round(4 + realDraw * 12)) * (hasVisor ? 1.7 : 1));
     const dotCol = archer.ex ? '#ef4444' : !readyToFire ? '#94a3b8' : meta.color || '#f8fafc';
     const alphaMult = readyToFire ? 0.82 : 0.38;
     for (let i = 1; i <= dotCount; i++) {

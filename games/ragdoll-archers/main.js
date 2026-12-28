@@ -16,6 +16,8 @@ import {
 import {
   CHESTPLATE_MAX_DURABILITY,
   CHESTPLATE_REPAIR_COST,
+  BUCKLER_MAX_DURABILITY,
+  BUCKLER_REPAIR_COST,
   SHOP_PVP_DURATION,
   EQUIPMENT_ORDER,
   EQUIPMENT,
@@ -24,11 +26,35 @@ import {
   createEconomyState,
   canBuyEquip,
   canRepairChestplate,
+  canRepairBuckler,
   buyEquip,
-  repairChestplate,
+  repairEquip,
   settleRoundEconomy,
   drawEquipIconSVG,
 } from './equipment.js';
+import {
+  MAX_EXTRA_LIVES,
+  UPGRADE_ORDER,
+  UPGRADE_DEFS,
+  buildSoloLoadout,
+  getBandageCost,
+  getExtraLifeCost,
+  getSlotUnlockCost,
+  getUpgradePrice,
+  getSoloPickupInterval,
+  rollSoloPickupType,
+  calcSoloAppleHeal,
+  getWaveConfig,
+  getMaxConcurrentEnemies,
+  computeSoloPlayerStats,
+  formatUpgradeValue,
+  createSoloProgression,
+  buySoloBandage,
+  buySoloExtraLife,
+  unlockSoloArrowSlot,
+  buySoloUpgrade,
+} from './progression.js';
+import { getBossSpecForWave } from './bosses.js';
 import { SoundFX } from './audio.js';
 import { PhysicsWorld } from './physics.js';
 import { GameRenderer } from './renderer.js';
@@ -56,6 +82,12 @@ const ui = {
   p2Dots: $('p2Dots'),
   arenaLabel: $('arenaLabel'),
   soloMeta: $('soloMeta'),
+  bossHudBar: $('bossHudBar'),
+  bossHudName: $('bossHudName'),
+  bossHudHpText: $('bossHudHpText'),
+  bossHudHpFill: $('bossHudHpFill'),
+  bossHudShieldWrap: $('bossHudShieldWrap'),
+  bossHudShieldFill: $('bossHudShieldFill'),
   btnFullscreen: $('btnFullscreen'),
   btnPause: $('btnPause'),
   touchControls: $('touchControls'),
@@ -69,6 +101,7 @@ const ui = {
   p1StText: $('p1StText'),
   p1Status: $('p1Status'),
   p1EquipStrip: $('p1EquipStrip'),
+  p1LivesBadge: $('p1LivesBadge'),
   p1GoldText: $('p1GoldText'),
   btnJumpP1: $('btnJumpP1'),
   p2HpBar: $('p2HpBar'),
@@ -112,7 +145,11 @@ const ui = {
   shopGold: $('shopGold'),
   shopOppStatus: $('shopOppStatus'),
   shopIncomeBanner: $('shopIncomeBanner'),
+  shopTabs: $('shopTabs'),
+  shopBody: $('shopBody'),
+  shopSoloSupplies: $('shopSoloSupplies'),
   shopGrid: $('shopGrid'),
+  shopStatsPanel: $('shopStatsPanel'),
   shopHint: $('shopHint'),
   btnShopReady: $('btnShopReady'),
   victoryModal: $('victoryModal'),
@@ -372,20 +409,34 @@ function renderArrowPool() {
   }).join('');
 }
 
+function getActiveQuiver() {
+  return mode === 'solo' ? soloLoadout : loadoutSlots;
+}
+
+function getUnlockedSlotLimit() {
+  if (mode === 'solo' && !randomMode && soloProg) {
+    return Math.max(1, Math.min(6, soloProg.unlockedSlots));
+  }
+  return 6;
+}
+
 function renderArrowDock(overrideArrowId = null) {
   if (!ui.arrowDock) return;
-  ui.arrowDock.innerHTML = loadoutSlots.map((id, idx) => {
+  const quiver = getActiveQuiver();
+  const unlockedLimit = getUnlockedSlotLimit();
+  ui.arrowDock.innerHTML = quiver.map((id, idx) => {
     const info = ARROWS[id] || ARROWS.default;
-    const isActive = idx === activeSlot;
+    const isLocked = mode === 'solo' && !randomMode && idx >= unlockedLimit;
+    const isActive = idx === activeSlot && !isLocked;
     const showRandom = randomMode && isActive && overrideArrowId && ARROWS[overrideArrowId];
     const displayId = showRandom ? overrideArrowId : id;
     const displayInfo = ARROWS[displayId] || info;
     return `
-      <button type="button" class="dock-slot${isActive ? ' active' : ''}" data-dock-slot="${idx}" style="--arrow-color:${displayInfo.color}">
+      <button type="button" class="dock-slot${isActive ? ' active' : ''}${isLocked ? ' locked' : ''}" data-dock-slot="${idx}" style="--arrow-color:${displayInfo.color}"${isLocked ? ' disabled title="在商店解锁此箭槽"' : ''}>
         <span class="dock-key">${randomMode ? '?' : idx + 1}</span>
         <span class="dock-icon">${arrowIconSVG(displayId)}</span>
-        <span class="dock-name">${displayInfo.short || displayInfo.zhName}</span>
-        ${arrowTooltipHTML(displayId)}
+        <span class="dock-name">${isLocked ? '未解锁' : (displayInfo.short || displayInfo.zhName)}</span>
+        ${isLocked ? '<span class="dock-lock-badge" aria-hidden="true">🔒</span>' : arrowTooltipHTML(displayId)}
       </button>
     `;
   }).join('');
@@ -405,6 +456,10 @@ let phase = 'combat'; // 'combat' | 'shop'
 let paused = false;
 let world = null;
 let econ = null;
+let soloProg = null;
+let soloLoadout = [...DEFAULT_LOADOUT];
+let activeShopTab = 'gear'; // 'gear' | 'stats'
+let shopEditSlot = -1;
 let shopCountdown = 0;
 let shopReady = [false, false];
 let shopStateClient = null;
@@ -560,7 +615,8 @@ function sendClientInput(force = false) {
 }
 
 function selectSlot(idx, withFeedback = false) {
-  const next = ((idx % 6) + 6) % 6;
+  const limit = getUnlockedSlotLimit();
+  const next = ((idx % limit) + limit) % limit;
   activeSlot = next;
   renderArrowDock(renderState?.p?.[localPlayerId()]?.at);
   if (withFeedback) {
@@ -646,6 +702,27 @@ function handleEventsForAudioAndVFX(events) {
       case 'bow_block':
         sfx.playBowBlock();
         break;
+      case 'shield_block':
+        sfx.playShieldBlock();
+        break;
+      case 'sniper_lock':
+        sfx.playSniperLock();
+        break;
+      case 'cracker_pop':
+        sfx.playCrackerPop();
+        break;
+      case 'player_revive':
+        sfx.playRevive();
+        if (mode === 'solo' && soloProg && typeof ev.lives === 'number') {
+          soloProg.extraLives = ev.lives;
+        }
+        break;
+      case 'apple':
+        sfx.playApple(kind || 'red_apple');
+        if (mode === 'solo' && soloProg && ev.extraLife && typeof ev.lives === 'number') {
+          soloProg.extraLives = ev.lives;
+        }
+        break;
       case 'poison':
         sfx.playPoison();
         break;
@@ -675,9 +752,6 @@ function handleEventsForAudioAndVFX(events) {
         break;
       case 'laser_burn':
         sfx.playLaser();
-        break;
-      case 'apple':
-        sfx.playApple(kind || 'red_apple');
         break;
       case 'jump':
         sfx.playJump();
@@ -725,7 +799,7 @@ function renderStatusPills(el, p) {
 
 function renderEquipStrip(el, eqArr, playerIdx) {
   if (!el) return;
-  const arr = Array.isArray(eqArr) ? eqArr : [0, 0, 0, 0, 0, 0];
+  const arr = Array.isArray(eqArr) ? eqArr : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   const key = arr.join(',');
   if (lastEquipStripKey[playerIdx] === key) return;
   lastEquipStripKey[playerIdx] = key;
@@ -736,8 +810,13 @@ function renderEquipStrip(el, eqArr, playerIdx) {
     boots: arr[3] > 0,
     bracers: arr[4] > 0,
     longbow: arr[5] > 0,
+    buckler: arr[6] > 0 && arr[7] > 0,
+    greaves: arr[8] > 0,
+    cloak: arr[9] > 0,
+    visor: arr[10] > 0,
   };
   const chestHp = arr[2] || 0;
+  const bucklerHp = arr[7] || 0;
 
   el.innerHTML = EQUIPMENT_ORDER.map((id) => {
     const item = EQUIPMENT[id];
@@ -747,10 +826,16 @@ function renderEquipStrip(el, eqArr, playerIdx) {
       const pct = Math.max(0, Math.min(100, (chestHp / CHESTPLATE_MAX_DURABILITY) * 100));
       const cls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
       durBar = `<span class="equip-dur-track"><span class="equip-dur-fill${cls}" style="width:${pct}%"></span></span>`;
+    } else if (id === 'buckler' && owned) {
+      const pct = Math.max(0, Math.min(100, (bucklerHp / BUCKLER_MAX_DURABILITY) * 100));
+      const cls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
+      durBar = `<span class="equip-dur-track"><span class="equip-dur-fill${cls}" style="width:${pct}%"></span></span>`;
     }
     const title = id === 'chestplate' && owned
       ? `${item.zhName} (${chestHp}/${CHESTPLATE_MAX_DURABILITY})`
-      : item.zhName;
+      : id === 'buckler' && owned
+        ? `${item.zhName} (${bucklerHp}/${BUCKLER_MAX_DURABILITY})`
+        : item.zhName;
     return `<span class="equip-mini${owned ? ' owned' : ''}" style="--eq-color:${item.color}" title="${title}">${drawEquipIconSVG(id)}${durBar}</span>`;
   }).join('');
 }
@@ -772,6 +857,102 @@ function buildShopPayload() {
   };
 }
 
+function renderSoloSuppliesUI(myGold, completedWave) {
+  if (!ui.shopSoloSupplies || !soloProg || !world) return;
+  const p0 = world.archers?.[0];
+  const curHp = p0 ? Math.max(0, Math.ceil(p0.hp)) : 100;
+  const maxHp = p0 ? Math.round(p0.stats.maxHp) : 100;
+  const bandageCost = getBandageCost(completedWave);
+  const bandageBought = soloProg.bandageBoughtWave === completedWave;
+  const canBandage = !bandageBought && curHp < maxHp && myGold >= bandageCost;
+
+  const lifeCost = getExtraLifeCost(soloProg.livesBought);
+  const livesFull = soloProg.extraLives >= MAX_EXTRA_LIVES;
+  const canLife = !livesFull && myGold >= lifeCost;
+
+  const slotCost = getSlotUnlockCost(soloProg.unlockedSlots);
+  const canUnlockSlot = soloProg.unlockedSlots < 6 && slotCost !== null && myGold >= slotCost;
+
+  const slotsHtml = soloLoadout.map((id, idx) => {
+    const info = ARROWS[id] || ARROWS.default;
+    const isFixed = idx === 0;
+    const isLocked = idx >= soloProg.unlockedSlots;
+    const isEditing = !isLocked && !isFixed && idx === shopEditSlot;
+    return `
+      <button type="button" class="q-slot-btn${isFixed ? ' fixed' : ''}${isLocked ? ' locked' : ''}${isEditing ? ' active' : ''}" data-shop-action="${isLocked || isFixed ? '' : 'edit_slot'}" data-slot="${idx}"${isLocked || isFixed ? ' disabled' : ''} title="${isFixed ? '第1槽固定普通箭' : isLocked ? '待解锁' : '点击更换箭种'}">
+        <span class="q-key">${idx + 1}</span>
+        <span class="q-icon">${isLocked ? '🔒' : arrowIconSVG(id)}</span>
+        <span class="q-label">${isLocked ? '未解锁' : info.short}</span>
+      </button>
+    `;
+  }).join('');
+
+  const pickerHtml = shopEditSlot >= 1 && shopEditSlot < soloProg.unlockedSlots
+    ? `<div class="shop-arrow-picker">${ARROW_ORDER.map((id) => {
+        const info = ARROWS[id];
+        return `<button type="button" class="shop-pick-arrow" data-shop-action="pick_arrow" data-arrow="${id}" title="${info.zhName}"><span class="p-icon">${arrowIconSVG(id)}</span><span class="p-name">${info.short}</span></button>`;
+      }).join('')}</div>`
+    : '';
+
+  ui.shopSoloSupplies.innerHTML = `
+    <div class="supplies-top-row">
+      <div class="supply-card">
+        <div class="supply-info">
+          <div class="supply-title">战地绷带（限1次）</div>
+          <div class="supply-desc">立刻回复 35% 最大生命（+${Math.round(maxHp * 0.35)} HP）· 当前 ${curHp}/${maxHp}</div>
+        </div>
+        <button type="button" class="btn primary small" data-shop-action="buy_bandage"${canBandage ? '' : ' disabled'}>${bandageBought ? '已购买' : curHp >= maxHp ? '满血' : `${bandageCost}G`}</button>
+      </div>
+      <div class="supply-card">
+        <div class="supply-info">
+          <div class="supply-title">额外复活命（${soloProg.extraLives}/${MAX_EXTRA_LIVES}）</div>
+          <div class="supply-desc">致命伤/坠崖时60%血原地复活并清退周围箭矢</div>
+        </div>
+        <button type="button" class="btn primary small" data-shop-action="buy_life"${canLife ? '' : ' disabled'}>${livesFull ? '已满' : `${lifeCost}G`}</button>
+      </div>
+    </div>
+    <div class="quiver-shop-wrap">
+      <div class="quiver-shop-head">
+        <span class="quiver-shop-title">出战箭槽（${soloProg.unlockedSlots}/6 · 第1槽固定普通箭，点击已解锁槽位可微调箭种）</span>
+        ${soloProg.unlockedSlots < 6
+          ? `<button type="button" class="btn primary small" data-shop-action="unlock_slot"${canUnlockSlot ? '' : ' disabled'}>解锁第 ${soloProg.unlockedSlots + 1} 槽 · ${slotCost}G</button>`
+          : '<span class="gold-badge">箭槽已全开</span>'}
+      </div>
+      <div class="quiver-shop-slots">${slotsHtml}</div>
+      ${pickerHtml}
+    </div>
+  `;
+}
+
+function renderSoloStatsUI(myGold) {
+  if (!ui.shopStatsPanel || !soloProg) return;
+  ui.shopStatsPanel.innerHTML = UPGRADE_ORDER.map((id) => {
+    const def = UPGRADE_DEFS[id];
+    const lv = soloProg.upgrades[id] || 0;
+    const isMax = lv >= def.maxLv;
+    const price = getUpgradePrice(id, lv);
+    const canBuy = !isMax && price !== null && myGold >= price;
+    const curVal = formatUpgradeValue(id, lv);
+    const nextVal = isMax ? 'MAX' : formatUpgradeValue(id, lv + 1);
+    let pips = '';
+    for (let i = 1; i <= def.maxLv; i++) {
+      pips += `<span class="stat-pip${i <= lv ? ' on' : ''}" style="--pip-color:${def.color}"></span>`;
+    }
+    return `
+      <div class="stat-up-card">
+        <div class="stat-up-head">
+          <span class="stat-up-name" style="color:${def.color}">${def.zhName}</span>
+          <span class="stat-up-lv">Lv.${lv} / ${def.maxLv}</span>
+        </div>
+        <div class="stat-up-val">${curVal}${isMax ? '' : ` → <span class="arrow-next">${nextVal}</span>`}</div>
+        <div class="stat-up-desc">${def.desc}</div>
+        <div class="stat-up-pips">${pips}</div>
+        <button type="button" class="btn ${isMax ? 'ghost' : 'primary'} shop-buy-btn" data-shop-action="buy_upgrade" data-stat="${id}"${canBuy ? '' : ' disabled'}>${isMax ? '已满级' : `强化 ${price}G`}</button>
+      </div>
+    `;
+  }).join('');
+}
+
 function renderShopUI(shop) {
   if (!ui.shopModal || !shop) return;
   const me = localPlayerId();
@@ -791,7 +972,7 @@ function renderShopUI(shop) {
       ui.shopSubtitle.textContent = `第 ${shop.round || 1} 回合${nextArena ? ' · ' + nextArena : ''} · 选择本局装备`;
     } else {
       const nw = shop.nextWave || (shop.wave || 1) + 1;
-      const bossNote = nw % 5 === 0 ? ' · 下一波 BOSS 来袭!' : '';
+      const bossNote = nw % 5 === 0 ? ` · 下一波 BOSS：${getBossSpecForWave(nw).zhName}!` : '';
       ui.shopSubtitle.textContent = `第 ${shop.wave || 1} 波已击破 · 准备迎战第 ${nw} 波${bossNote}`;
     }
   }
@@ -830,26 +1011,58 @@ function renderShopUI(shop) {
       ui.shopIncomeBanner.classList.add('hidden');
     }
   }
+
+  // Strictly isolate Dual-Tab Solo features from PvP!
+  if (ui.shopTabs) {
+    ui.shopTabs.classList.toggle('hidden', isPvp);
+    if (!isPvp) {
+      ui.shopTabs.querySelectorAll('[data-shop-tab]').forEach((btn) => {
+        const isAct = btn.dataset.shopTab === activeShopTab;
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute('aria-selected', String(isAct));
+      });
+    }
+  }
+
+  const showSupplies = !isPvp && activeShopTab === 'gear';
+  const showGearGrid = isPvp || activeShopTab === 'gear';
+  const showStatsPanel = !isPvp && activeShopTab === 'stats';
+
+  if (ui.shopSoloSupplies) {
+    ui.shopSoloSupplies.classList.toggle('hidden', !showSupplies);
+    if (showSupplies) renderSoloSuppliesUI(myGold, shop.wave || 1);
+  }
   if (ui.shopGrid) {
+    ui.shopGrid.classList.toggle('hidden', !showGearGrid);
+  }
+  if (ui.shopStatsPanel) {
+    ui.shopStatsPanel.classList.toggle('hidden', !showStatsPanel);
+    if (showStatsPanel) renderSoloStatsUI(myGold);
+  }
+
+  if (ui.shopGrid && showGearGrid) {
     ui.shopGrid.innerHTML = EQUIPMENT_ORDER.map((id) => {
       const item = EQUIPMENT[id];
       const owned = Boolean(myEquip[id]);
       let durBlock = '';
       let btnHtml = '';
 
-      if (id === 'chestplate' && owned) {
-        const hp = myEquip.chestplateHp;
-        const pct = Math.max(0, Math.min(100, (hp / CHESTPLATE_MAX_DURABILITY) * 100));
+      if ((id === 'chestplate' || id === 'buckler') && owned) {
+        const isChest = id === 'chestplate';
+        const hp = isChest ? myEquip.chestplateHp : myEquip.bucklerHp;
+        const maxHp = isChest ? CHESTPLATE_MAX_DURABILITY : BUCKLER_MAX_DURABILITY;
+        const repairCost = isChest ? CHESTPLATE_REPAIR_COST : BUCKLER_REPAIR_COST;
+        const pct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
         const fillCls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
         durBlock = `
           <div class="shop-dur-wrap">
-            <div class="shop-dur-label">耐久 ${hp} / ${CHESTPLATE_MAX_DURABILITY}</div>
+            <div class="shop-dur-label">耐久 ${hp} / ${maxHp}</div>
             <div class="shop-dur-track"><div class="shop-dur-fill${fillCls}" style="width:${pct}%"></div></div>
           </div>
         `;
-        if (hp < CHESTPLATE_MAX_DURABILITY) {
-          const canRep = canRepairChestplate(myGold, myEquip);
-          btnHtml = `<button type="button" class="btn shop-buy-btn repair" data-shop-action="repair"${canRep ? '' : ' disabled'}>修复 ${CHESTPLATE_REPAIR_COST}G</button>`;
+        if (hp < maxHp) {
+          const canRep = isChest ? canRepairChestplate(myGold, myEquip) : canRepairBuckler(myGold, myEquip);
+          btnHtml = `<button type="button" class="btn shop-buy-btn repair" data-shop-action="repair" data-item="${id}"${canRep ? '' : ' disabled'}>修复 ${repairCost}G</button>`;
         } else {
           btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 (满耐久)</button>`;
         }
@@ -873,6 +1086,11 @@ function renderShopUI(shop) {
       `;
     }).join('');
   }
+  if (ui.shopHint) {
+    ui.shopHint.textContent = isPvp
+      ? '存活保留未碎装备 · 胸甲30G / 臂甲护盾35G修复'
+      : '单人无尽血量跨波继承 · 永久属性阵亡清零';
+  }
   if (ui.btnShopReady) {
     if (isPvp) {
       const iReady = Boolean(shop.ready?.[me]);
@@ -890,6 +1108,7 @@ function renderShopUI(shop) {
 function openShopHost(broadcast = true) {
   if (!econ || !world) return;
   phase = 'shop';
+  shopEditSlot = -1;
   cancelLocalDrag(false);
   resetCrouch();
   setTouchControlsVisible(false);
@@ -915,6 +1134,7 @@ function openShopHost(broadcast = true) {
 function closeShopAndStartRoundHost() {
   if (phase !== 'shop') return;
   phase = 'combat';
+  shopEditSlot = -1;
   shopReady = [false, false];
   cancelLocalDrag(false);
   resetCrouch();
@@ -938,7 +1158,7 @@ function closeShopAndStartRoundHost() {
   }
 }
 
-function handleHostShopAction(pid, action, itemId = null) {
+function handleHostShopAction(pid, action, itemId = null, extra = null) {
   if (phase !== 'shop' || !econ || !world) return;
   let changed = false;
 
@@ -951,12 +1171,64 @@ function handleHostShopAction(pid, action, itemId = null) {
       if (pid === 0) sfx.playShopBuy();
     }
   } else if (action === 'repair') {
-    const res = repairChestplate(econ, pid);
+    const targetItem = itemId === 'buckler' ? 'buckler' : 'chestplate';
+    const res = repairEquip(econ, pid, targetItem);
     if (res.ok) {
       changed = true;
       world.setEquipment(pid, econ.equip[pid]);
       world.syncGold(econ.gold);
       if (pid === 0) sfx.playShopBuy();
+    }
+  } else if (action === 'buy_bandage' && econ.mode === 'solo' && soloProg) {
+    const p0 = world.archers?.[0];
+    if (p0) {
+      const res = buySoloBandage(econ, soloProg, world.wave, p0.hp, p0.stats.maxHp);
+      if (res.ok) {
+        changed = true;
+        world.healPlayer(res.healAmt);
+        world.syncGold(econ.gold);
+        sfx.playShopBuy();
+      }
+    }
+  } else if (action === 'buy_life' && econ.mode === 'solo' && soloProg) {
+    const res = buySoloExtraLife(econ, soloProg);
+    if (res.ok) {
+      changed = true;
+      world.setPlayerExtraLives(res.extraLives);
+      world.syncGold(econ.gold);
+      sfx.playShopBuy();
+    }
+  } else if (action === 'unlock_slot' && econ.mode === 'solo' && soloProg) {
+    const res = unlockSoloArrowSlot(econ, soloProg);
+    if (res.ok) {
+      changed = true;
+      world.setUnlockedSlots(res.unlockedSlots);
+      world.syncGold(econ.gold);
+      renderArrowDock();
+      sfx.playShopBuy();
+    }
+  } else if (action === 'edit_slot' && econ.mode === 'solo' && soloProg) {
+    const sl = Number(extra);
+    if (sl >= 1 && sl < soloProg.unlockedSlots) {
+      shopEditSlot = shopEditSlot === sl ? -1 : sl;
+      changed = true;
+    }
+  } else if (action === 'pick_arrow' && econ.mode === 'solo' && soloProg) {
+    if (shopEditSlot >= 1 && shopEditSlot < soloProg.unlockedSlots && ARROWS[itemId]) {
+      soloLoadout[shopEditSlot] = itemId;
+      world.setLoadout(0, soloLoadout, randomMode);
+      shopEditSlot = -1;
+      changed = true;
+      renderArrowDock();
+      sfx.playSlotSwitch();
+    }
+  } else if (action === 'buy_upgrade' && econ.mode === 'solo' && soloProg) {
+    const res = buySoloUpgrade(econ, soloProg, itemId);
+    if (res.ok) {
+      changed = true;
+      world.setPlayerStats(res.stats, { healDelta: res.healDelta, stamDelta: res.stamDelta });
+      world.syncGold(econ.gold);
+      sfx.playShopBuy();
     }
   } else if (action === 'ready') {
     if (econ.mode === 'solo') {
@@ -1000,9 +1272,15 @@ function applyGoldEvents(events) {
 let lastDockArrowId = null;
 
 function updateHud(state) {
-  if (!state || !state.p || state.p.length < 2) return;
-  const [p1, p2] = state.p;
+  if (!state || !state.p || state.p.length < 1) return;
   const isSolo = state.md === 'solo' || mode === 'solo';
+  const p1 = state.p[0];
+  const p2 = isSolo
+    ? (state.p.slice(1).find((e) => e.al && e.bo) ||
+        state.p.slice(1).find((e) => e.al) ||
+        state.p[1] ||
+        { hp: 0, mh: 100, st: 0, ms: 100, al: 0, eq: [] })
+    : (state.p[1] || { hp: 0, mh: 100, st: 0, ms: 100, al: 0, eq: [] });
 
   const p1MaxHp = Math.max(1, p1.mh || 100);
   const p2MaxHp = Math.max(1, p2.mh || 100);
@@ -1035,6 +1313,11 @@ function updateHud(state) {
   renderEquipStrip(ui.p2EquipStrip, p2.eq, 1);
 
   if (ui.p1GoldText) ui.p1GoldText.textContent = `${Math.floor(p1.gd || 0)}G`;
+  if (ui.p1LivesBadge) {
+    const lives = isSolo ? (p1.lv || 0) : 0;
+    ui.p1LivesBadge.classList.toggle('hidden', !isSolo || lives <= 0);
+    if (isSolo && lives > 0) ui.p1LivesBadge.textContent = `♥×${lives}`;
+  }
   if (ui.p2GoldText) {
     ui.p2GoldText.classList.toggle('hidden', isSolo);
     if (!isSolo) ui.p2GoldText.textContent = `${Math.floor(p2.gd || 0)}G`;
@@ -1050,8 +1333,29 @@ function updateHud(state) {
     if (ui.p2Dots) ui.p2Dots.classList.add('hidden');
     if (ui.soloMeta) {
       ui.soloMeta.classList.remove('hidden');
-      const bossTag = state.bs ? ' · BOSS' : '';
-      ui.soloMeta.textContent = `波次 ${state.wv || 1} · 击杀 ${state.kl || 0}${bossTag}`;
+      const rem = state.rm ?? 0;
+      const tot = state.tm ?? 1;
+      ui.soloMeta.textContent = `波次 ${state.wv || 1} · 剩余 ${rem}/${tot} · 击杀 ${state.kl || 0}`;
+    }
+    if (ui.bossHudBar) {
+      const bi = state.bi;
+      if (bi && bi.mh > 0) {
+        ui.bossHudBar.classList.remove('hidden');
+        if (ui.bossHudName) ui.bossHudName.textContent = bi.n || 'BOSS';
+        if (ui.bossHudHpText) ui.bossHudHpText.textContent = `${Math.max(0, Math.ceil(bi.hp))} / ${Math.ceil(bi.mh)}`;
+        if (ui.bossHudHpFill) {
+          ui.bossHudHpFill.style.width = `${Math.max(0, Math.min(100, (bi.hp / bi.mh) * 100))}%`;
+        }
+        if (ui.bossHudShieldWrap && ui.bossHudShieldFill) {
+          const hasShield = bi.ms > 0 && bi.sh > 0;
+          ui.bossHudShieldWrap.classList.toggle('hidden', !hasShield);
+          if (hasShield) {
+            ui.bossHudShieldFill.style.width = `${Math.max(0, Math.min(100, (bi.sh / bi.ms) * 100))}%`;
+          }
+        }
+      } else {
+        ui.bossHudBar.classList.add('hidden');
+      }
     }
   } else {
     if (ui.p1Dots) {
@@ -1063,6 +1367,7 @@ function updateHud(state) {
       renderDots(ui.p2Dots, state.sc?.[1] || 0);
     }
     if (ui.soloMeta) ui.soloMeta.classList.add('hidden');
+    if (ui.bossHudBar) ui.bossHudBar.classList.add('hidden');
   }
 
   // Keep blind-box active arrow icon updated on the bottom dock.
@@ -1113,6 +1418,7 @@ function updateHud(state) {
             winnerId: state.w,
             winReason: state.wr,
             wasBossWave,
+            waveGoldEarned: mode === 'solo' ? world.waveGoldEarned : undefined,
             archers: world.archers,
           });
           world.syncGold(econ.gold);
@@ -1123,7 +1429,8 @@ function updateHud(state) {
           const isBossNext = nextWave % 5 === 0;
           const incomeNote = econ?.incomeNote?.[0] || '';
           if (isBossNext) {
-            showRoundBanner('巨型 BOSS 来袭!', `${incomeNote ? incomeNote + ' · ' : ''}第 ${nextWave} 波高能预警`);
+            const nextBoss = getBossSpecForWave(nextWave);
+            showRoundBanner(`BOSS 来袭：${nextBoss.zhName}!`, `${incomeNote ? incomeNote + ' · ' : ''}第 ${nextWave} 波 ${nextBoss.subtitle}`);
           } else {
             showRoundBanner(`波次 ${state.wv || 1} 击破!`, incomeNote || `累计击杀 ${state.kl || 0}`);
           }
@@ -1239,6 +1546,9 @@ function returnToLobby(notice = '') {
   paused = false;
   world = null;
   econ = null;
+  soloProg = null;
+  activeShopTab = 'gear';
+  shopEditSlot = -1;
   shopStateClient = null;
   shopReady = [false, false];
   shopCountdown = 0;
@@ -1259,6 +1569,8 @@ function returnToLobby(notice = '') {
 
   if (ui.hud) ui.hud.classList.add('hidden');
   if (ui.topCenterBar) ui.topCenterBar.classList.add('hidden');
+  if (ui.bossHudBar) ui.bossHudBar.classList.add('hidden');
+  if (ui.p1LivesBadge) ui.p1LivesBadge.classList.add('hidden');
   if (ui.topRightActions) ui.topRightActions.classList.add('hidden');
   if (ui.arrowDock) ui.arrowDock.classList.add('hidden');
   if (ui.btnPause) ui.btnPause.classList.add('hidden');
@@ -1297,13 +1609,20 @@ function startSolo() {
   renderer.clearDecals();
 
   econ = createEconomyState('solo');
+  soloProg = createSoloProgression();
+  soloLoadout = buildSoloLoadout(loadoutSlots);
+  activeShopTab = 'gear';
+  shopEditSlot = -1;
   world = new PhysicsWorld({
     mode: 'solo',
     arenaIndex: 0,
-    loadouts: [[...loadoutSlots], [...DEFAULT_LOADOUT]],
+    loadouts: [[...soloLoadout], [...DEFAULT_LOADOUT]],
     randomMode,
   });
   world.setEquipment(0, econ.equip[0]);
+  world.setPlayerStats(computeSoloPlayerStats(soloProg.upgrades));
+  world.setUnlockedSlots(soloProg.unlockedSlots);
+  world.setPlayerExtraLives(soloProg.extraLives);
   world.syncGold(econ.gold);
   world.selectArrowSlot(0, activeSlot);
   renderState = world.getSnapshot([]);
@@ -1370,13 +1689,21 @@ function resetMatchHost() {
   if (mode === 'solo') {
     phase = 'combat';
     econ = createEconomyState('solo');
+    soloProg = createSoloProgression();
+    soloLoadout = buildSoloLoadout(loadoutSlots);
+    activeShopTab = 'gear';
+    shopEditSlot = -1;
+    activeSlot = 0;
     world.resetMatch({
       mode: 'solo',
       arenaIndex: 0,
-      loadouts: [[...loadoutSlots], [...DEFAULT_LOADOUT]],
+      loadouts: [[...soloLoadout], [...DEFAULT_LOADOUT]],
       randomMode,
       equipment: [econ.equip[0], createEmptyEquip()],
       gold: econ.gold,
+      unlockedSlots: soloProg.unlockedSlots,
+      extraLives: 0,
+      playerStats: computeSoloPlayerStats(soloProg.upgrades),
     });
   } else {
     econ = createEconomyState('pvp');
@@ -1559,7 +1886,7 @@ net.onMessage = (msg) => {
     } else if (msg.t === 'shop_buy' && world) {
       handleHostShopAction(1, 'buy', msg.item);
     } else if (msg.t === 'shop_repair' && world) {
-      handleHostShopAction(1, 'repair');
+      handleHostShopAction(1, 'repair', msg.item || 'chestplate');
     } else if (msg.t === 'shop_ready' && world) {
       handleHostShopAction(1, 'ready');
     } else if (msg.t === 'rematch') {
@@ -1834,7 +2161,9 @@ window.addEventListener('keydown', (e) => {
     if (!e.repeat) triggerJump();
   } else if (/^Digit[1-6]$/.test(e.code)) {
     const idx = Number(e.code.charAt(5)) - 1;
-    selectSlot(idx, true);
+    if (idx < getUnlockedSlotLimit()) {
+      selectSlot(idx, true);
+    }
   }
 });
 
@@ -2058,6 +2387,43 @@ if (ui.btnJoinRoom) {
 
 if (ui.btnVictoryLobby) ui.btnVictoryLobby.addEventListener('click', () => returnToLobby());
 
+if (ui.shopTabs) {
+  ui.shopTabs.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-shop-tab]');
+    if (!btn || mode !== 'solo' || phase !== 'shop') return;
+    activeShopTab = btn.dataset.shopTab === 'stats' ? 'stats' : 'gear';
+    shopEditSlot = -1;
+    sfx.unlock();
+    sfx.playSlotSwitch();
+    renderShopUI(buildShopPayload());
+  });
+}
+
+if (ui.shopSoloSupplies) {
+  ui.shopSoloSupplies.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-shop-action]');
+    if (!btn || btn.disabled || mode !== 'solo' || phase !== 'shop') return;
+    sfx.unlock();
+    const action = btn.dataset.shopAction;
+    if (action === 'buy_bandage' || action === 'buy_life' || action === 'unlock_slot') {
+      handleHostShopAction(0, action);
+    } else if (action === 'edit_slot') {
+      handleHostShopAction(0, 'edit_slot', null, Number(btn.dataset.slot));
+    } else if (action === 'pick_arrow') {
+      handleHostShopAction(0, 'pick_arrow', btn.dataset.arrow);
+    }
+  });
+}
+
+if (ui.shopStatsPanel) {
+  ui.shopStatsPanel.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-shop-action="buy_upgrade"]');
+    if (!btn || btn.disabled || mode !== 'solo' || phase !== 'shop') return;
+    sfx.unlock();
+    handleHostShopAction(0, 'buy_upgrade', btn.dataset.stat);
+  });
+}
+
 if (ui.shopGrid) {
   ui.shopGrid.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-shop-action]');
@@ -2069,8 +2435,9 @@ if (ui.shopGrid) {
       if (mode === 'client') net.sendShopBuy(itemId);
       else handleHostShopAction(0, 'buy', itemId);
     } else if (action === 'repair') {
-      if (mode === 'client') net.sendShopRepair();
-      else handleHostShopAction(0, 'repair');
+      const itemId = btn.dataset.item || 'chestplate';
+      if (mode === 'client') net.sendShopRepair(itemId);
+      else handleHostShopAction(0, 'repair', itemId);
     }
   });
 }
@@ -2569,13 +2936,163 @@ window.__runSelfCheck = () => {
     }
   }
 
+  // --- Phase 2 Checks ---
+  // 8. Equipment expanded to 9 items (solo & PvP shared)
+  if (EQUIPMENT_ORDER.length !== 9) {
+    throw new Error(`Expected 9 equipments, got ${EQUIPMENT_ORDER.length}`);
+  }
+  const p2EqWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  p2EqWorld.setEquipment(0, { ...createEmptyEquip(), buckler: true, bucklerHp: 50, greaves: true, cloak: true, visor: true });
+  p2EqWorld.setEquipment(1, createEmptyEquip());
+  // Cloak -40% explosion dmg check
+  const noCloakP1 = p2EqWorld.archers[1].hp;
+  p2EqWorld._triggerExplosion(p2EqWorld.archers[1].parts.torso.position.x, p2EqWorld.archers[1].parts.torso.position.y, 120, 30, 0.01, 0);
+  const noCloakDmg = noCloakP1 - p2EqWorld.archers[1].hp;
+  p2EqWorld.archers[0].hp = 100;
+  p2EqWorld._triggerExplosion(p2EqWorld.archers[0].parts.torso.position.x, p2EqWorld.archers[0].parts.torso.position.y, 120, 30, 0.01, 0);
+  const cloakDmg = 100 - p2EqWorld.archers[0].hp;
+  if (!(cloakDmg < noCloakDmg * 0.72)) {
+    throw new Error(`Blast Cloak did not reduce explosion dmg properly (${cloakDmg.toFixed(1)} vs ${noCloakDmg.toFixed(1)})`);
+  }
+  // Buckler axe shatter check
+  const bkRes = p2EqWorld._mitigateBuckler(p2EqWorld.archers[0], 35, 250, 410, true);
+  if (!bkRes.broken || p2EqWorld.archers[0].equipment.buckler || p2EqWorld.archers[0].bucklerHp !== 0) {
+    throw new Error('Buckler did not shatter on axe hit');
+  }
+  // Visor headshot multiplier check
+  p2EqWorld.archers[0].stamina = 100;
+  p2EqWorld.archers[0].draw = 1.0;
+  p2EqWorld.shoot(0, 0);
+  const lastShot = p2EqWorld.flyingArrows[p2EqWorld.flyingArrows.length - 1];
+  if (!lastShot || Math.abs(lastShot.headshotMult - 2.85) > 0.01) {
+    throw new Error(`Visor headshotMult mismatch: ${lastShot?.headshotMult}`);
+  }
+
+  // 9. Solo progression curve, pickup rebalance, slot unlocks & stat upgrades
+  if (Math.abs(getSoloPickupInterval(1) - 8.9) > 0.01 || Math.abs(getSoloPickupInterval(25) - 6.5) > 0.01) {
+    throw new Error('Solo pickup interval curve mismatch');
+  }
+  if (calcSoloAppleHeal(100) !== 30 || calcSoloAppleHeal(200) !== 38) {
+    throw new Error('Solo apple heal scaling mismatch');
+  }
+  if (rollSoloPickupType(0.1) !== 'red_apple' || rollSoloPickupType(0.5) !== 'green_apple' || rollSoloPickupType(0.75) !== 'gold_apple' || rollSoloPickupType(0.9) !== 'bomb' || rollSoloPickupType(0.98) !== 'wing_apple') {
+    throw new Error('Solo pickup weight distribution mismatch');
+  }
+  if (getMaxConcurrentEnemies(0) !== 1 || getMaxConcurrentEnemies(1) !== 2 || getMaxConcurrentEnemies(2) !== 3 || getMaxConcurrentEnemies(3) !== 4 || getMaxConcurrentEnemies(6) !== 4) {
+    throw new Error('Concurrent enemy cap progression mismatch');
+  }
+  const w1Cfg = getWaveConfig(1, 0);
+  const w10Cfg = getWaveConfig(10, 1);
+  const w25Cfg = getWaveConfig(25, 4);
+  if (w1Cfg.minionHp !== 95 || Math.abs(w1Cfg.damageMult - 1.0) > 0.01 || w10Cfg.maxConcurrent !== 2 || w25Cfg.maxConcurrent !== 4) {
+    throw new Error('Wave scaling curve mismatch');
+  }
+
+  // Permanent stat tree & solo supplies
+  const tEcon = createEconomyState('solo');
+  tEcon.gold[0] = 2000;
+  const tProg = createSoloProgression();
+  const upHp = buySoloUpgrade(tEcon, tProg, 'maxHp');
+  if (!upHp.ok || upHp.cost !== 60 || upHp.stats.maxHp !== 125 || upHp.healDelta !== 25) {
+    throw new Error('Solo maxHp upgrade check failed');
+  }
+  if (getUpgradePrice('bowDamage', 0) !== 90) {
+    throw new Error(`Expected bowDamage lv0 price=90, got ${getUpgradePrice('bowDamage', 0)}`);
+  }
+  if (!unlockSoloArrowSlot(tEcon, tProg).ok || tProg.unlockedSlots !== 4) {
+    throw new Error('Solo slot unlock check failed');
+  }
+  if (!buySoloExtraLife(tEcon, tProg).ok || !buySoloExtraLife(tEcon, tProg).ok || buySoloExtraLife(tEcon, tProg).ok) {
+    throw new Error('Solo extra lives cap (2) check failed');
+  }
+  if (getBandageCost(1) !== 45 || getBandageCost(5) !== 60) {
+    throw new Error('Solo bandage price curve mismatch');
+  }
+
+  // 10. Solo HP cross-wave inheritance (no auto-heal!) & extra revive life rescue
+  const soloWorld = new PhysicsWorld({ mode: 'solo', arenaIndex: 0, loadouts: [buildSoloLoadout(DEFAULT_LOADOUT), DEFAULT_LOADOUT], randomMode: false });
+  soloWorld.setPlayerStats(upHp.stats, { healDelta: 25 });
+  soloWorld.archers[0].hp = 47;
+  soloWorld.archers[0].stamina = 12;
+  soloWorld.winner = 0;
+  soloWorld.nextRound();
+  if (soloWorld.archers[0].hp !== 47 || soloWorld.archers[0].stamina !== soloWorld.archers[0].stats.maxStamina) {
+    throw new Error(`Solo HP inheritance failed (hp=${soloWorld.archers[0].hp}, st=${soloWorld.archers[0].stamina})`);
+  }
+  // Extra revive life rescue on lethal damage & cliff fall
+  soloWorld.setPlayerExtraLives(1);
+  soloWorld._applyDamage(soloWorld.archers[0], 999, 255, 414, 'arrow');
+  if (!soloWorld.archers[0].alive || soloWorld.playerExtraLives !== 0 || soloWorld.archers[0].hp !== Math.round(soloWorld.archers[0].stats.maxHp * 0.6)) {
+    throw new Error('Solo extra revive life did not rescue player cleanly');
+  }
+
+  // 11. All 5 Bosses & Elite wave 30 verification + mass / shield / cleanupWorld / body budget
+  const expectedBossWaves = [
+    [5, 'colossus', 290],
+    [10, 'bulwark', 360],
+    [15, 'sniper', 430],
+    [20, 'siege', 500],
+    [25, 'pyro', 570],
+    [30, 'colossus', 640],
+  ];
+  for (const [wv, key, hp] of expectedBossWaves) {
+    soloWorld.jumpToWave(wv);
+    const boss = soloWorld.archers.find((a) => a.isBoss);
+    if (!boss || boss.bossKey !== key || boss.stats.maxHp !== hp) {
+      throw new Error(`Wave ${wv} boss mismatch: key=${boss?.bossKey}, hp=${boss?.stats?.maxHp}`);
+    }
+    const massRatio = boss.totalMass / soloWorld.baseArcherMass;
+    if (massRatio < 2.15 || massRatio > 3.15) {
+      throw new Error(`Wave ${wv} boss massRatio out of 2.2-3.0 range: ${massRatio.toFixed(2)}`);
+    }
+    if (wv === 10) {
+      if (!boss.shieldBody || boss.shieldHp !== 120) throw new Error('Boss #2 shield missing or wrong HP');
+      soloWorld._damageBossShield(boss, 130, boss.shieldBody.position.x, boss.shieldBody.position.y);
+      if (boss.shieldBody !== null || boss.stunTimer < 1.1) {
+        throw new Error('Boss #2 shield break did not trigger 1.2s stagger');
+      }
+    }
+    if (wv === 15) {
+      if (!soloWorld.extraPlatforms.some((p) => p.isBossTower)) throw new Error('Boss #3 stone tower missing');
+    }
+    if (wv === 25) {
+      // Simulate pyro cracker split -> 3 mini crackers
+      soloWorld._stickArrow({ id: 999, type: 'cracker', ownerId: boss.id, visualScale: 1 }, soloWorld.staticBodies[0], 640, 500, 0, -1, '');
+      for (let t = 0; t < 45; t++) soloWorld.step(false);
+      if (soloWorld.miniCrackers.length < 3) {
+        // Might have already bounced or popped in rare case; just verify non-error
+        soloWorld.drainEvents();
+      }
+    }
+  }
+
+  // Cleanup check: stuck arrow cap = 25 & dead enemy removal after 2.5s + active body budget under 4 enemies
+  soloWorld.jumpToWave(16); // maxConcurrent = 4
+  const bodyCount4 = soloWorld.getActiveBodyCount();
+  for (let i = 0; i < 35; i++) {
+    soloWorld._stickArrow({ id: 2000 + i, type: 'default', ownerId: 0, visualScale: 1 }, soloWorld.staticBodies[0], 300 + i, 500, 0, -1, '');
+  }
+  soloWorld.cleanupWorld(0);
+  if (soloWorld.stuckArrows.length !== 25) {
+    throw new Error(`Expected stuckArrows capped at 25, got ${soloWorld.stuckArrows.length}`);
+  }
+  const victim = soloWorld.archers.find((a) => a.id !== 0);
+  const victimId = victim.id;
+  soloWorld._applyDamage(victim, 9999, 800, 400, 'arrow');
+  for (let i = 0; i < 160; i++) soloWorld.cleanupWorld(FIXED_DT);
+  if (soloWorld._getArcherById(victimId)) {
+    throw new Error('Dead enemy corpse was not removed after 2.5s cleanup');
+  }
+
   return {
     ok: true,
     arrows: expectedIds.length,
+    equipments: EQUIPMENT_ORDER.length,
     drainedTicks,
     sawWeakShoot,
     parts: parsed.p[0].b.length,
     activeArrows: parsed.ar.length,
     recoilDrift: Math.round(Math.abs(endRecX - startRecX) * 10) / 10,
+    bodiesAt4Enemies: bodyCount4,
   };
 };

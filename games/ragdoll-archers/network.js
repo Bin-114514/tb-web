@@ -214,8 +214,8 @@ export class NetworkManager {
     return this.send({ t: 'shop_buy', item });
   }
 
-  sendShopRepair() {
-    return this.send({ t: 'shop_repair' });
+  sendShopRepair(item = 'chestplate') {
+    return this.send({ t: 'shop_repair', item });
   }
 
   sendShopReady() {

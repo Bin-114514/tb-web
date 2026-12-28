@@ -32,16 +32,49 @@ import {
 } from './arrows.js';
 import {
   CHESTPLATE_MAX_DURABILITY,
+  BUCKLER_MAX_DURABILITY,
+  HEADSHOT_BOUNTY,
   createEmptyEquip,
   cloneEquip,
 } from './equipment.js';
+import {
+  SOLO_GREEN_STAMINA,
+  SOLO_GOLD_APPLE_GOLD,
+  SOLO_WING_HP,
+  SOLO_WING_STAMINA,
+  SOLO_WING_GOLD,
+  MAX_EXTRA_LIVES,
+  SOLO_START_UNLOCKED_SLOTS,
+  getSoloPickupInterval,
+  rollSoloPickupType,
+  calcSoloAppleHeal,
+  getWaveConfig,
+  getMinionKillGold,
+  getBossKillGold,
+  pickMinionArrow,
+  rollMinionSpec,
+} from './progression.js';
+import {
+  BOSS_ARROWS,
+  getBossSpecForWave,
+  getBossTowerPlatforms,
+  pickBossArrow,
+} from './bosses.js';
 
-const MAX_STUCK_ARROWS = 32;
+const MAX_STUCK_ARROWS = 25;
 const MAX_BALLOONS = 10;
 const MAX_BALLOONS_PER_ARCHER = 2;
 const MAX_DROPPED_HELMETS = 6;
 const MAX_LINEAR_VEL = 28;
 const MAX_ANGULAR_VEL = 0.38;
+const DEAD_CORPSE_LIFETIME = 2.5;
+const DEAD_CORPSE_FADE_START = 1.7;
+const ENEMY_RESPAWN_DELAY = 0.85;
+const CRACKER_SPLIT_DELAY = 0.6;
+const MINI_CRACKER_FUSE = 0.7;
+const MINI_CRACKER_RADIUS = 82;
+const MINI_CRACKER_DMG = 16;
+const MINI_CRACKER_FORCE = 0.022;
 
 const DEFLECTABLE_ARROWS = new Set([
   'default',
@@ -53,7 +86,15 @@ const DEFLECTABLE_ARROWS = new Set([
   'shot',
 ]);
 
-const HELMET_SHATTER_ARROWS = new Set(['axe', 'mace']);
+const HELMET_SHATTER_ARROWS = new Set(['axe', 'mace', 'siege_bolt']);
+const BUCKLER_SHATTER_ARROWS = new Set(['axe', 'mace', 'siege_bolt']);
+const DEFAULT_BASE_STATS = {
+  maxHp: MAX_HP,
+  maxStamina: MAX_STAMINA,
+  staminaRegenRate: STAMINA_REGEN_RATE,
+  pullRate: BASE_PULL_RATE,
+  damageMult: 1.0,
+};
 
 const SHOT_OFFSETS = [-0.14, 0, 0.14];
 
@@ -121,6 +162,7 @@ function r2(n) {
 
 function getArrowDef(id) {
   if (id && ARROWS && ARROWS[id]) return ARROWS[id];
+  if (id && BOSS_ARROWS && BOSS_ARROWS[id]) return BOSS_ARROWS[id];
   if (ARROWS && ARROWS.default) return ARROWS.default;
   return {
     id: 'default',
@@ -134,7 +176,9 @@ function getArrowDef(id) {
 }
 
 function normalizeArrowId(id) {
-  return id && ARROWS && ARROWS[id] ? id : 'default';
+  if (id && ARROWS && ARROWS[id]) return id;
+  if (id && BOSS_ARROWS && BOSS_ARROWS[id]) return id;
+  return 'default';
 }
 
 function normalizeLoadout(arr) {
@@ -225,12 +269,20 @@ export class PhysicsWorld {
     this.round = 1;
     this.wave = 1;
     this.kills = 0;
+    this.bossesKilled = 0;
     this.bossActive = false;
     this.winner = -1;
     this.matchWinner = -1;
     this.winReason = '';
     this.pendingEquipment = [createEmptyEquip(), createEmptyEquip()];
     this.playerGold = [0, 0];
+    this.playerStats = { ...DEFAULT_BASE_STATS };
+    this.soloCarryHp = null;
+    this.playerExtraLives = 0;
+    this.unlockedSlots = this.mode === 'solo' ? SOLO_START_UNLOCKED_SLOTS : 6;
+    this.baseArcherMass = 0;
+    this.waveGoldEarned = 0;
+    this.waveTotalEnemies = 1;
 
     this.engine = null;
     this.resetMatch({
@@ -239,6 +291,85 @@ export class PhysicsWorld {
       loadouts: this.loadouts,
       randomMode: this.randomMode,
     });
+  }
+
+  _getArcherById(id) {
+    if (this.archerById && this.archerById.has(id)) return this.archerById.get(id);
+    if (this.archers) {
+      for (const a of this.archers) {
+        if (a && a.id === id) return a;
+      }
+    }
+    return null;
+  }
+
+  getActiveBodyCount() {
+    if (!this.engine) return 0;
+    return this.M.Composite.allBodies(this.engine.world).length;
+  }
+
+  setPlayerStats(stats = {}, { healDelta = 0, stamDelta = 0 } = {}) {
+    this.playerStats = {
+      maxHp: Math.max(MAX_HP, Number(stats.maxHp) || this.playerStats.maxHp),
+      maxStamina: Math.max(MAX_STAMINA, Number(stats.maxStamina) || this.playerStats.maxStamina),
+      staminaRegenRate: Number(stats.staminaRegenRate) || this.playerStats.staminaRegenRate,
+      pullRate: Number(stats.pullRate) || this.playerStats.pullRate,
+      damageMult: Number(stats.damageMult) || this.playerStats.damageMult,
+    };
+    const p0 = this.archers?.[0];
+    if (p0) {
+      p0.stats = { ...this.playerStats };
+      p0.maxHp = p0.stats.maxHp;
+      p0.maxStamina = p0.stats.maxStamina;
+      if (healDelta > 0) {
+        p0.hp = Math.min(p0.stats.maxHp, Math.round((p0.hp + healDelta) * 10) / 10);
+      } else {
+        p0.hp = Math.min(p0.stats.maxHp, p0.hp);
+      }
+      if (stamDelta > 0) {
+        p0.stamina = Math.min(p0.stats.maxStamina, Math.round((p0.stamina + stamDelta) * 10) / 10);
+      } else {
+        p0.stamina = Math.min(p0.stats.maxStamina, p0.stamina);
+      }
+      if (this.mode === 'solo') {
+        this.soloCarryHp = p0.hp;
+      }
+    }
+  }
+
+  healPlayer(amount) {
+    const p0 = this.archers?.[0];
+    if (!p0 || !p0.alive) return 0;
+    const prev = p0.hp;
+    p0.hp = Math.min(p0.stats.maxHp, Math.round((p0.hp + Math.max(0, Number(amount) || 0)) * 10) / 10);
+    if (this.mode === 'solo') this.soloCarryHp = p0.hp;
+    return p0.hp - prev;
+  }
+
+  setPlayerExtraLives(lives) {
+    const clamped = clamp(Math.floor(Number(lives) || 0), 0, MAX_EXTRA_LIVES);
+    this.playerExtraLives = clamped;
+    if (this.archers?.[0]) this.archers[0].extraLives = clamped;
+  }
+
+  setUnlockedSlots(count) {
+    const clamped = this.mode === 'solo' ? clamp(Math.floor(Number(count) || SOLO_START_UNLOCKED_SLOTS), 1, 6) : 6;
+    this.unlockedSlots = clamped;
+    if (this.selectedSlots[0] >= clamped) {
+      this.selectArrowSlot(0, 0);
+    }
+  }
+
+  jumpToWave(waveNum) {
+    const w = Math.max(1, Math.floor(Number(waveNum) || 1));
+    this.wave = w;
+    this.bossesKilled = Math.floor((w - 1) / 5);
+    this.winner = -1;
+    this.matchWinner = -1;
+    if (this.mode === 'solo' && this.archers?.[0]?.alive) {
+      this.soloCarryHp = clamp(this.archers[0].hp, 1, this.playerStats.maxHp);
+    }
+    this._setupRound();
   }
 
   resetMatch(options = {}) {
@@ -261,6 +392,8 @@ export class PhysicsWorld {
         cloneEquip(options.equipment[0]),
         cloneEquip(options.equipment[1]),
       ];
+    } else if (options.equipment === undefined) {
+      this.pendingEquipment = [createEmptyEquip(), createEmptyEquip()];
     }
     if (Array.isArray(options.gold)) {
       this.playerGold = [
@@ -268,6 +401,14 @@ export class PhysicsWorld {
         Math.max(0, Math.floor(Number(options.gold[1]) || 0)),
       ];
     }
+
+    this.playerStats = options.playerStats ? { ...DEFAULT_BASE_STATS, ...options.playerStats } : { ...DEFAULT_BASE_STATS };
+    this.soloCarryHp = null;
+    this.playerExtraLives = Math.max(0, Math.min(MAX_EXTRA_LIVES, Math.floor(Number(options.extraLives) || 0)));
+    this.unlockedSlots = this.mode === 'solo'
+      ? clamp(Math.floor(Number(options.unlockedSlots) || SOLO_START_UNLOCKED_SLOTS), 1, 6)
+      : 6;
+    this.bossesKilled = 0;
 
     this.scores = [0, 0];
     this.round = 1;
@@ -279,8 +420,14 @@ export class PhysicsWorld {
   }
 
   nextRound(arenaIndex) {
-    if (this.mode === 'solo' && this.winner === 0) {
-      this.wave += 1;
+    if (this.mode === 'solo') {
+      const p0 = this.archers?.[0];
+      if (p0 && p0.alive) {
+        this.soloCarryHp = clamp(p0.hp, 1, this.playerStats.maxHp);
+      }
+      if (this.winner === 0) {
+        this.wave += 1;
+      }
     }
     this.round += 1;
     if (arenaIndex !== undefined && arenaIndex !== null) {
@@ -295,11 +442,12 @@ export class PhysicsWorld {
     if (pid !== 0 && pid !== 1) return;
     const clean = cloneEquip(eq);
     this.pendingEquipment[pid] = clean;
-    const archer = this.archers?.[pid];
+    const archer = this._getArcherById(pid);
     if (archer) {
       archer.equipment = cloneEquip(clean);
       archer.helmet = clean.helmet ? Math.max(archer.helmet || 0, 1) : 0;
       archer.chestplateHp = clean.chestplate ? clean.chestplateHp : 0;
+      archer.bucklerHp = clean.buckler ? clean.bucklerHp : 0;
     }
   }
 
@@ -310,8 +458,10 @@ export class PhysicsWorld {
       Math.max(0, Math.floor(Number(goldArr[1]) || 0)),
     ];
     if (this.archers) {
-      if (this.archers[0]) this.archers[0].gold = this.playerGold[0];
-      if (this.archers[1]) this.archers[1].gold = this.playerGold[1];
+      const p0 = this._getArcherById(0);
+      const p1 = this.mode === 'pvp' ? this._getArcherById(1) : null;
+      if (p0) p0.gold = this.playerGold[0];
+      if (p1) p1.gold = this.playerGold[1];
     }
   }
 
@@ -320,9 +470,10 @@ export class PhysicsWorld {
     this.loadouts[pid] = normalizeLoadout(arr6);
     this.randomModes[pid] = Boolean(randomMode);
     if (pid === 0) this.randomMode = this.randomModes[0];
-    const archer = this.archers?.[pid];
+    const archer = this._getArcherById(pid);
     if (archer) {
-      const slot = clamp(this.selectedSlots[pid] || 0, 0, 5);
+      const maxSlot = this.mode === 'solo' && pid === 0 ? Math.max(0, this.unlockedSlots - 1) : 5;
+      const slot = clamp(this.selectedSlots[pid] || 0, 0, maxSlot);
       archer.arrowType = this.randomModes[pid]
         ? randomArrowId(false)
         : this.loadouts[pid][slot];
@@ -331,9 +482,12 @@ export class PhysicsWorld {
 
   selectArrowSlot(pid, slotIndex) {
     if (pid !== 0 && pid !== 1) return 'default';
-    const idx = ((Math.floor(Number(slotIndex) || 0) % 6) + 6) % 6;
+    const maxSlots = this.mode === 'solo' && pid === 0 && !this.randomModes[0]
+      ? Math.max(1, Math.min(6, this.unlockedSlots))
+      : 6;
+    const idx = ((Math.floor(Number(slotIndex) || 0) % maxSlots) + maxSlots) % maxSlots;
     this.selectedSlots[pid] = idx;
-    const archer = this.archers?.[pid];
+    const archer = this._getArcherById(pid);
     if (this.randomModes[pid]) {
       return archer ? archer.arrowType : 'default';
     }
@@ -375,19 +529,96 @@ export class PhysicsWorld {
     this.nextPickupId = 1;
     this.nextHelmetId = 1;
     this.nextBalloonId = 1;
+    this.nextArcherId = 1;
+    this.nextMiniCrackerId = 1;
 
     this.apples = [];
-    this.pickupTimer = 2.4;
+    this.pickupTimer = this.mode === 'solo' ? getSoloPickupInterval(this.wave) * 0.55 : 2.4;
     this.flyingArrows = [];
     this.stuckArrows = [];
     this.droppedHelmets = [];
     this.balloons = [];
+    this.miniCrackers = [];
 
     this.arrowByBodyId = new Map();
     this.partByBodyId = new Map();
+    this.shieldByBodyId = new Map();
+    this.archerById = new Map();
+    this.inputsById = new Map();
+    this.aiById = new Map();
     this.staticBodies = [];
+    this.extraPlatforms = [];
+    this.enemyQueue = [];
+    this.spawnTimer = 0;
+    this.waveGoldEarned = 0;
 
-    for (const p of this.arena.platforms) {
+    const p0Spawn = this.arena.spawns[0];
+    const p1Spawn = this.arena.spawns[1];
+
+    const waveCfg = this.mode === 'solo' ? getWaveConfig(this.wave, this.bossesKilled) : null;
+    const isBossWave = Boolean(this.mode === 'solo' && waveCfg.isBossWave);
+    const bossSpec = isBossWave ? getBossSpecForWave(this.wave) : null;
+    this.bossActive = isBossWave;
+    this.activeBossSpec = bossSpec;
+
+    this.wavePlatforms = [...this.arena.platforms];
+    this.rightPerches = [];
+
+    if (this.mode === 'solo') {
+      if (bossSpec && bossSpec.bossKey === 'sniper') {
+        const towerPlats = getBossTowerPlatforms();
+        this.extraPlatforms.push(...towerPlats);
+        this.wavePlatforms.push(...towerPlats);
+        // Sniper takes perch 0 on top of the narrow stone tower (top y = 330)
+        this.rightPerches = [
+          { slot: 0, x: 1052, y: 244, isTower: true },
+          { slot: 1, x: 875, y: 404 },
+          { slot: 2, x: 750, y: 284 },
+          { slot: 3, x: 960, y: 464 },
+        ];
+        const extraMinionSlabs = [
+          { x: 875, y: 525, w: 120, h: 46, kind: 'stone', seed: 401 },
+          { x: 750, y: 398, w: 112, h: 40, kind: 'stone', seed: 409 },
+        ];
+        this.extraPlatforms.push(...extraMinionSlabs);
+        this.wavePlatforms.push(...extraMinionSlabs);
+      } else {
+        const baseRightTop = p1Spawn.y + 86;
+        this.rightPerches = [
+          { slot: 0, x: p1Spawn.x, y: p1Spawn.y },
+          { slot: 1, x: 830, y: 336 },
+          { slot: 2, x: 1060, y: 246 },
+          { slot: 3, x: 700, y: 432 },
+        ];
+        // Add staggered right-side floating perches once maxConcurrent >= 2 (Waves 6+)
+        if (waveCfg.maxConcurrent >= 2) {
+          const extra = [
+            { x: 830, y: 452, w: 126, h: 46, kind: 'stone', seed: 421 },
+          ];
+          if (waveCfg.maxConcurrent >= 3) {
+            extra.push({ x: 1060, y: 362, w: 120, h: 44, kind: 'stone', seed: 433 });
+          }
+          if (waveCfg.maxConcurrent >= 4) {
+            extra.push({ x: 700, y: 548, w: 118, h: 44, kind: 'stone', seed: 443 });
+          }
+          // Avoid overlapping arena base slabs horizontally & vertically
+          for (const ep of extra) {
+            const overlaps = this.arena.platforms.some(
+              (ap) =>
+                Math.abs(ap.x - ep.x) < (ap.w + ep.w) * 0.45 &&
+                Math.abs(ap.y - ep.y) < (ap.h + ep.h) * 0.55
+            );
+            if (!overlaps) {
+              this.extraPlatforms.push(ep);
+              this.wavePlatforms.push(ep);
+            }
+          }
+          void baseRightTop;
+        }
+      }
+    }
+
+    for (const p of this.wavePlatforms) {
       const body = this.M.Bodies.rectangle(p.x, p.y, p.w, p.h, {
         isStatic: true,
         friction: 0.95,
@@ -400,130 +631,212 @@ export class PhysicsWorld {
       this.M.Composite.add(this.engine.world, body);
     }
 
-    const isBossWave = this.mode === 'solo' && this.wave % 5 === 0;
-    this.bossActive = isBossWave;
-
-    const p0Spawn = this.arena.spawns[0];
-    const p1Spawn = this.arena.spawns[1];
-
     const p0Equip = cloneEquip(this.pendingEquipment[0]);
     const p0Helmet = p0Equip.helmet ? 1 : 0;
-
-    // P2 uses shop equipment in PvP; in Solo, AI scales gear across waves (Boss gets helmet=2 + chestplate).
-    let p1Equip = createEmptyEquip();
-    let p1Helmet = 0;
-    if (this.mode === 'pvp') {
-      p1Equip = cloneEquip(this.pendingEquipment[1]);
-      p1Helmet = p1Equip.helmet ? 1 : 0;
-    } else if (isBossWave) {
-      p1Helmet = 2;
-      p1Equip = {
-        helmet: true,
-        chestplate: true,
-        chestplateHp: CHESTPLATE_MAX_DURABILITY,
-        boots: this.wave >= 10,
-        bracers: false,
-        longbow: false,
-      };
-    } else if (this.wave === 2) {
-      if (Math.random() < 0.35) {
-        p1Equip.helmet = true;
-        p1Helmet = 1;
-      }
-    } else if (this.wave >= 3) {
-      const hChance = clamp(0.35 + this.wave * 0.07, 0.35, 0.82);
-      const cChance = clamp(0.28 + (this.wave - 3) * 0.08, 0.28, 0.65);
-      const bChance = clamp(0.22 + (this.wave - 3) * 0.07, 0.22, 0.55);
-      if (Math.random() < hChance) {
-        p1Equip.helmet = true;
-        p1Helmet = 1;
-      }
-      if (Math.random() < cChance) {
-        p1Equip.chestplate = true;
-        p1Equip.chestplateHp = CHESTPLATE_MAX_DURABILITY;
-      }
-      if (Math.random() < bChance) {
-        p1Equip.boots = true;
-      }
-    }
-
-    const p1Scale = isBossWave ? 1.45 : 1.0;
-    const p1MaxHp = isBossWave ? 240 : MAX_HP;
-    // Lift Giant Boss spawn y upward so its scaled feet stand cleanly on the platform top.
-    const p1SpawnY = p1Spawn.y - (p1Scale - 1) * 86;
+    const p0Stats = this.mode === 'solo' ? { ...this.playerStats } : { ...DEFAULT_BASE_STATS };
+    const p0Hp = this.mode === 'solo' && this.soloCarryHp !== null
+      ? clamp(this.soloCarryHp, 1, p0Stats.maxHp)
+      : p0Stats.maxHp;
 
     const p0StartArrow = this.randomModes[0]
       ? randomArrowId(false)
-      : this.loadouts[0][this.selectedSlots[0] || 0];
-    const p1StartArrow =
-      this.mode === 'solo'
-        ? this._pickAIArrow(isBossWave)
-        : this.randomModes[1]
-          ? randomArrowId(false)
-          : this.loadouts[1][this.selectedSlots[1] || 0];
+      : this.loadouts[0][clamp(this.selectedSlots[0] || 0, 0, Math.max(0, this.unlockedSlots - 1))];
 
-    this.archers = [
-      this._createArcher(0, p0Spawn.x, p0Spawn.y, 1, {
+    const player0 = this._createArcher(0, p0Spawn.x, p0Spawn.y, 1, {
+      scale: 1.0,
+      isBoss: false,
+      stats: p0Stats,
+      startHp: p0Hp,
+      helmet: p0Helmet,
+      equipment: p0Equip,
+      gold: this.playerGold[0] || 0,
+      extraLives: this.mode === 'solo' ? this.playerExtraLives : 0,
+      arrowType: p0StartArrow,
+    });
+    if (!this.baseArcherMass) {
+      this.baseArcherMass = player0.totalMass;
+    }
+
+    this.archers = [player0];
+    this.archerById.set(0, player0);
+    this.inputs = [{ crouch: false, aim: false, ang: 0.08, pwr: 0 }];
+    this.inputsById.set(0, this.inputs[0]);
+
+    if (this.mode === 'pvp') {
+      const p1Equip = cloneEquip(this.pendingEquipment[1]);
+      const p1Helmet = p1Equip.helmet ? 1 : 0;
+      const p1StartArrow = this.randomModes[1]
+        ? randomArrowId(false)
+        : this.loadouts[1][this.selectedSlots[1] || 0];
+      const player1 = this._createArcher(1, p1Spawn.x, p1Spawn.y, -1, {
         scale: 1.0,
         isBoss: false,
-        maxHp: MAX_HP,
-        helmet: p0Helmet,
-        equipment: p0Equip,
-        gold: this.playerGold[0] || 0,
-        arrowType: p0StartArrow,
-      }),
-      this._createArcher(1, p1Spawn.x, p1SpawnY, -1, {
-        scale: p1Scale,
-        isBoss: isBossWave,
-        maxHp: p1MaxHp,
+        stats: { ...DEFAULT_BASE_STATS },
+        startHp: MAX_HP,
         helmet: p1Helmet,
         equipment: p1Equip,
         gold: this.playerGold[1] || 0,
         arrowType: p1StartArrow,
-      }),
-    ];
-
-    this.inputs = [
-      { crouch: false, aim: false, ang: 0.08, pwr: 0 },
-      { crouch: false, aim: false, ang: Math.PI - 0.08, pwr: 0 },
-    ];
-
-    this.ai = {
-      phase: 'think',
-      timer: isBossWave ? 0.55 : 0.75,
-      aimAngle: Math.PI - 0.12,
-      targetPower: 0.72,
-      drawPower: 0,
-      dodgeCd: 0,
-      crouchTimer: 0,
-      homePlatform: this._findPlatformNear(p1Spawn.x, p1Spawn.y + 88),
-    };
-
-    if (isBossWave) {
-      this.events.push({
-        e: 'boss_spawn',
-        wave: this.wave,
-        x: Math.round(p1Spawn.x),
-        y: Math.round(p1SpawnY),
       });
+      this.archers.push(player1);
+      this.archerById.set(1, player1);
+      const inp1 = { crouch: false, aim: false, ang: Math.PI - 0.08, pwr: 0 };
+      this.inputs.push(inp1);
+      this.inputsById.set(1, inp1);
+      this.ai = null;
+      this.waveTotalEnemies = 1;
+    } else {
+      // Build Solo wave spawn queue (Boss first if Boss wave, then wave minions)
+      if (isBossWave && bossSpec) {
+        this.enemyQueue.push(bossSpec);
+      }
+      for (let i = 0; i < waveCfg.minionCount; i++) {
+        this.enemyQueue.push(rollMinionSpec(this.wave));
+      }
+      this.waveTotalEnemies = this.enemyQueue.length;
+
+      // Spawn up to maxConcurrent enemies onto staggered right-side perches
+      const initialCount = Math.min(waveCfg.maxConcurrent, this.enemyQueue.length);
+      for (let i = 0; i < initialCount; i++) {
+        this._spawnNextSoloEnemy();
+      }
+      this.ai = this.aiById.get(this.archers[1]?.id) || null;
     }
 
     this.M.Events.on(this.engine, 'collisionStart', (evt) => this._handleCollisions(evt));
   }
 
-  _pickAIArrow(isBoss = false) {
-    if (isBoss) {
-      const bossPool = ['axe', 'tnt', 'chainsaw', 'laser', 'mace', 'shot', 'balloon', 'electro', 'vampire'];
-      return bossPool[Math.floor(Math.random() * bossPool.length)];
+  _pickOpenPerch(isBoss = false, bossKey = '') {
+    if (isBoss && bossKey === 'sniper' && this.rightPerches[0]) {
+      return this.rightPerches[0];
     }
-    const specialChance = clamp(0.45 + this.wave * 0.08, 0.45, 0.88);
-    return Math.random() < specialChance ? randomArrowId(true) : 'default';
+    const usedSlots = new Set();
+    for (const a of this.archers) {
+      if (a.id !== 0 && !a.removed && a.perchSlot >= 0) {
+        usedSlots.add(a.perchSlot);
+      }
+    }
+    for (const p of this.rightPerches) {
+      if (isBoss && p.slot === 0 && !usedSlots.has(0)) return p;
+      if (!isBoss && this.activeBossSpec?.bossKey === 'sniper' && p.slot === 0) continue;
+      if (!usedSlots.has(p.slot)) return p;
+    }
+    return this.rightPerches[0] || { slot: 0, x: this.arena.spawns[1].x, y: this.arena.spawns[1].y };
+  }
+
+  _spawnNextSoloEnemy() {
+    if (this.enemyQueue.length === 0) return null;
+    const spec = this.enemyQueue.shift();
+    const id = this.nextArcherId++;
+    const perch = this._pickOpenPerch(Boolean(spec.isBoss), spec.bossKey || '');
+    const s = spec.scale || 1.0;
+    const spawnY = perch.y - (s - 1) * 86;
+
+    const massMult = spec.isBoss ? (spec.massMult || 2.6) : 1.0;
+    const densityMult = spec.isBoss ? massMult / Math.max(1, s * s) : 1.0;
+
+    const enemy = this._createArcher(id, perch.x, spawnY, -1, {
+      scale: s,
+      densityMult,
+      isBoss: Boolean(spec.isBoss),
+      bossKey: spec.bossKey || '',
+      bossSpec: spec.isBoss ? spec : null,
+      stats: {
+        maxHp: spec.maxHp,
+        maxStamina: spec.isBoss ? 140 : MAX_STAMINA,
+        staminaRegenRate: spec.isBoss ? 14.5 : STAMINA_REGEN_RATE,
+        pullRate: spec.pullRate || BASE_PULL_RATE,
+        damageMult: spec.damageMult || 1.0,
+      },
+      startHp: spec.maxHp,
+      helmet: spec.helmet || 0,
+      equipment: spec.equipment || createEmptyEquip(),
+      gold: 0,
+      arrowType: spec.startArrow || 'default',
+      perchSlot: perch.slot,
+      arrowVisualScale: spec.arrowVisualScale || 1.0,
+      aimErrorRad: spec.aimErrorRad ?? 0.22,
+    });
+
+    if (spec.isBoss && spec.bossKey === 'bulwark' && spec.shieldMaxHp > 0) {
+      const shW = 14 * s;
+      const shH = 66 * s;
+      const shX = perch.x - 28 * s;
+      const shY = spawnY - 4 * s;
+      const shieldBody = this.M.Bodies.rectangle(shX, shY, shW, shH, {
+        isStatic: false,
+        collisionFilter: { group: enemy.group },
+        density: 0.0004,
+        friction: 0.5,
+        frictionAir: 0.08,
+        restitution: 0.05,
+        label: `shield:${id}`,
+      });
+      this.M.Body.setInertia(shieldBody, Infinity);
+      this.M.Composite.add(this.engine.world, shieldBody);
+      enemy.shieldBody = shieldBody;
+      enemy.shieldHp = spec.shieldMaxHp;
+      enemy.shieldMaxHp = spec.shieldMaxHp;
+      enemy.shieldW = shW;
+      enemy.shieldH = shH;
+      this.shieldByBodyId.set(shieldBody.id, enemy);
+    }
+
+    const inp = { crouch: false, aim: false, ang: Math.PI - 0.12, pwr: 0 };
+    this.inputsById.set(id, inp);
+
+    const reloadBase = spec.isBoss
+      ? spec.reloadMin + Math.random() * Math.max(0.1, spec.reloadMax - spec.reloadMin)
+      : Math.max(0.55, 0.95 - this.wave * 0.02) + Math.random() * 0.5;
+    const aiState = {
+      phase: 'think',
+      timer: reloadBase * 0.65,
+      aimAngle: Math.PI - 0.12,
+      targetPower: 0.72,
+      dodgeCd: 0,
+      crouchTimer: 0,
+      homePlatform: this._findPlatformNear(perch.x, perch.y + 88),
+      shotCount: 0,
+      sniperLockTimer: 0,
+      sniperLockStarted: false,
+      sniperLockedAngle: Math.PI - 0.1,
+      bombSummonTimer: spec.bombSummonInterval || 6.0,
+      chargeGlow: 0,
+    };
+    this.aiById.set(id, aiState);
+
+    this.archers.push(enemy);
+    this.archerById.set(id, enemy);
+
+    if (spec.isBoss) {
+      this.events.push({
+        e: 'boss_spawn',
+        wave: this.wave,
+        bossKey: spec.bossKey,
+        name: spec.zhName,
+        sub: spec.subtitle,
+        accent: spec.accent,
+        x: Math.round(perch.x),
+        y: Math.round(spawnY),
+      });
+    }
+    return enemy;
+  }
+
+  _pickAIArrow(isBoss = false, archer = null) {
+    if (isBoss && archer?.bossKey) {
+      const ai = this.aiById.get(archer.id);
+      return pickBossArrow(archer.bossKey, ai ? ai.shotCount : 0);
+    }
+    return pickMinionArrow(this.wave);
   }
 
   _findPlatformNear(x, y) {
     let best = null;
     let bestScore = Infinity;
-    for (const p of this.arena.platforms) {
+    const list = this.wavePlatforms || this.arena.platforms;
+    for (const p of list) {
+      if (p.isParapet) continue;
       const top = p.y - p.h * 0.5;
       const dx = Math.abs(x - p.x);
       const dy = Math.abs(y - top);
@@ -539,16 +852,23 @@ export class PhysicsWorld {
   _createArcher(id, x, y, facing, opts = {}) {
     const { Bodies, Constraint, Body, Composite } = this.M;
     const s = opts.scale || 1.0;
+    const dm = opts.densityMult || 1.0;
     const isBoss = Boolean(opts.isBoss);
-    const maxHp = opts.maxHp || MAX_HP;
     const equipment = cloneEquip(opts.equipment);
+    // Preserve above-cap Elite/Boss armor durability (cloneEquip clamps player gear to standard caps)
+    if (opts.equipment?.chestplate && Number(opts.equipment.chestplateHp) > CHESTPLATE_MAX_DURABILITY) {
+      equipment.chestplateHp = Math.round(opts.equipment.chestplateHp);
+    }
+    if (opts.equipment?.buckler && Number(opts.equipment.bucklerHp) > BUCKLER_MAX_DURABILITY) {
+      equipment.bucklerHp = Math.round(opts.equipment.bucklerHp);
+    }
     const helmet = opts.helmet !== undefined ? Math.max(0, Math.floor(opts.helmet)) : (equipment.helmet ? 1 : 0);
     equipment.helmet = helmet > 0;
     const group = Body.nextGroup(true);
 
     const baseOpts = (part, density = 0.0022) => ({
       collisionFilter: { group },
-      density,
+      density: density * dm,
       friction: 0.78,
       frictionAir: 0.018,
       restitution: 0.06,
@@ -647,6 +967,11 @@ export class PhysicsWorld {
       pullRate: opts.stats?.pullRate ?? BASE_PULL_RATE,
       damageMult: opts.stats?.damageMult ?? 1.0,
     };
+    const startHp = clamp(
+      opts.startHp !== undefined ? opts.startHp : stats.maxHp,
+      1,
+      stats.maxHp
+    );
 
     return {
       id,
@@ -654,11 +979,17 @@ export class PhysicsWorld {
       facing,
       scale: s,
       isBoss,
+      bossKey: opts.bossKey || '',
+      bossSpec: opts.bossSpec || null,
+      perchSlot: opts.perchSlot ?? -1,
+      arrowVisualScale: opts.arrowVisualScale ?? 1.0,
+      aimErrorRad: opts.aimErrorRad ?? 0.22,
       parts,
       bodyList,
+      constraints,
       totalMass,
       stats,
-      hp: stats.maxHp,
+      hp: startHp,
       maxHp: stats.maxHp,
       stamina: stats.maxStamina,
       maxStamina: stats.maxStamina,
@@ -674,6 +1005,18 @@ export class PhysicsWorld {
       helmet,
       equipment,
       chestplateHp: equipment.chestplate ? equipment.chestplateHp : 0,
+      chestplateMaxHp: Math.max(CHESTPLATE_MAX_DURABILITY, equipment.chestplateHp || 0),
+      bucklerHp: equipment.buckler ? equipment.bucklerHp : 0,
+      shieldBody: null,
+      shieldHp: 0,
+      shieldMaxHp: 0,
+      shieldW: 0,
+      shieldH: 0,
+      extraLives: Math.max(0, Math.floor(Number(opts.extraLives) || 0)),
+      invulnTimer: 0,
+      deathTimer: 0,
+      fadeAlpha: 1,
+      removed: false,
       gold: Math.max(0, Math.floor(Number(opts.gold) || 0)),
       hitKnockbackTimer: 0,
       alive: true,
@@ -694,24 +1037,28 @@ export class PhysicsWorld {
   }
 
   setInput(pid, input = {}) {
-    if (pid !== 0 && pid !== 1) return;
-    if (input.slot !== undefined && input.slot !== null) {
-      const idx = ((Math.floor(Number(input.slot) || 0) % 6) + 6) % 6;
+    const a = this._getArcherById(pid);
+    if (!a) return;
+    if ((pid === 0 || pid === 1) && input.slot !== undefined && input.slot !== null && !(this.mode === 'solo' && pid === 1)) {
+      const maxSlots = this.mode === 'solo' && pid === 0 && !this.randomModes[0] ? Math.max(1, this.unlockedSlots) : 6;
+      const idx = ((Math.floor(Number(input.slot) || 0) % maxSlots) + maxSlots) % maxSlots;
       if (idx !== this.selectedSlots[pid] && !this.randomModes[pid]) {
         this.selectArrowSlot(pid, idx);
       }
     }
-    const prev = this.inputs[pid];
-    this.inputs[pid] = {
+    const prev = this.inputsById.get(pid) || { crouch: false, aim: false, ang: a.aimAngle, pwr: 0 };
+    const next = {
       crouch: Boolean(input.crouch),
       aim: Boolean(input.aim),
       ang: Number.isFinite(input.ang) ? input.ang : prev.ang,
       pwr: clamp(Number(input.pwr) || 0, 0, 1),
     };
+    this.inputsById.set(pid, next);
+    if (pid === 0 || pid === 1) this.inputs[pid] = next;
   }
 
   jump(pid) {
-    const a = this.archers[pid];
+    const a = this._getArcherById(pid);
     if (!a || !a.alive || this.winner !== -1) return false;
     if (a.jumpCd > 0 || a.stamina < JUMP_COST) return false;
 
@@ -721,7 +1068,7 @@ export class PhysicsWorld {
 
     const { Body } = this.M;
     const { torso, head, thighL, thighR } = a.parts;
-    const mScale = a.scale * a.scale;
+    const mScale = this.baseArcherMass > 0 ? a.totalMass / this.baseArcherMass : a.scale * a.scale;
     const jumpMult = a.equipment.boots ? 0.85 : 1;
     const torsoAng = wrapAngle(torso.angle);
     const knockedDown = Math.abs(torsoAng) > 0.85;
@@ -765,7 +1112,7 @@ export class PhysicsWorld {
   }
 
   shoot(pid, angle, forceWeak = false) {
-    const a = this.archers[pid];
+    const a = this._getArcherById(pid);
     if (!a || !a.alive || this.winner !== -1) return false;
     if (!forceWeak && (a.exhaustedLock > 0 || a.nockCooldown > 0)) return false;
 
@@ -776,7 +1123,8 @@ export class PhysicsWorld {
       a.aiming = false;
       a.draw = 0;
       a.power = 0;
-      if (this.inputs[pid]) this.inputs[pid].aim = false;
+      const curInp = this.inputsById.get(pid);
+      if (curInp) curInp.aim = false;
       a.stamina = Math.max(0, a.stamina - CANCEL_STAMINA_COST);
       a.staminaRegenDelay = STAMINA_REGEN_DELAY;
       this.events.push({
@@ -813,19 +1161,26 @@ export class PhysicsWorld {
     a.rapidDecayTimer = 0;
 
     const ang = Number.isFinite(angle) ? angle : a.aimAngle;
-    const speed = arrowSpeedFromPower(actualDraw, arrowType, isWeak) * (!isWeak && a.equipment.longbow ? 1.08 : 1);
+    const speedMultBoss = a.bossKey === 'sniper' ? 1.32 : 1.0;
+    const speed =
+      arrowSpeedFromPower(actualDraw, arrowType, isWeak) *
+      (!isWeak && a.equipment.longbow ? 1.08 : 1) *
+      (arrowType === 'siege_bolt' || arrowType === 'cracker' ? (arrowDef.speedMult || 1) : 1) *
+      speedMultBoss;
 
     a.facing = Math.cos(ang) >= 0 ? 1 : -1;
     a.aimAngle = ang;
     a.aiming = false;
     a.draw = 0;
     a.power = 0;
-    if (this.inputs[pid]) this.inputs[pid].aim = false;
+    const curInp = this.inputsById.get(pid);
+    if (curInp) curInp.aim = false;
 
     const shoulder = this._shoulderPos(a);
-    const muzzleDist = 36 * a.scale;
+    const muzzleDist = (a.bossKey === 'siege' ? 48 : 36) * a.scale;
     const originX = shoulder.x + Math.cos(ang) * muzzleDist;
     const originY = shoulder.y + Math.sin(ang) * muzzleDist;
+    const arrowVScale = a.arrowVisualScale || 1.0;
 
     if (arrowType === 'shot') {
       const volleyId = this.nextVolleyId++;
@@ -836,7 +1191,7 @@ export class PhysicsWorld {
           draw: actualDraw,
           baseDamage: isMain ? (arrowDef.mainDamage ?? 12) : (arrowDef.subDamage ?? 6),
           kbMult: isMain ? 0.55 : 0.30,
-          visualScale: isMain ? 1.0 : 0.78,
+          visualScale: (isMain ? 1.0 : 0.78) * arrowVScale,
           volleyId,
         });
       }
@@ -844,16 +1199,17 @@ export class PhysicsWorld {
       this._spawnArrow(a, originX, originY, ang, speed, arrowType, isWeak, {
         draw: actualDraw,
         baseDamage: arrowDef.baseDamage,
-        kbMult: null,
-        visualScale: 1.0,
+        kbMult: arrowType === 'siege_bolt' ? 2.15 : null,
+        visualScale: arrowVScale,
         volleyId: 0,
       });
     }
 
     // Punchy lean-back rotational kick with minimal translational recoil so feet never slide off platforms.
     const weight = arrowDef.weight || 1;
-    const mScale = a.scale * a.scale;
-    const recoilMag = 0.0025 * weight * (isWeak ? 0.35 : 0.45 + 0.7 * actualDraw) * mScale;
+    const mScale = this.baseArcherMass > 0 ? a.totalMass / this.baseArcherMass : a.scale * a.scale;
+    const bossRecoilDamp = a.isBoss ? 0.35 : 1.0;
+    const recoilMag = 0.0025 * weight * (isWeak ? 0.35 : 0.45 + 0.7 * actualDraw) * mScale * bossRecoilDamp;
     this.M.Body.applyForce(a.parts.torso, a.parts.torso.position, {
       x: -Math.cos(ang) * recoilMag,
       y: -Math.sin(ang) * recoilMag,
@@ -863,7 +1219,7 @@ export class PhysicsWorld {
       y: -Math.sin(ang) * recoilMag * 0.45,
     });
     const dir = Math.cos(ang) >= 0 ? 1 : -1;
-    const kickBase = (isWeak ? 0.3 : 0.45 + 0.7 * actualDraw) * clamp(weight, 0.7, 2.0);
+    const kickBase = (isWeak ? 0.3 : 0.45 + 0.7 * actualDraw) * clamp(weight, 0.7, 2.0) * bossRecoilDamp;
     this.M.Body.setAngularVelocity(
       a.parts.torso,
       clamp(a.parts.torso.angularVelocity - dir * 0.095 * kickBase, -MAX_ANGULAR_VEL, MAX_ANGULAR_VEL)
@@ -896,9 +1252,11 @@ export class PhysicsWorld {
       });
     }
 
-    // Rotate arrow in random blind-box mode (or stamina-aware solo AI next pick)
-    if (this.mode === 'solo' && pid === 1) {
-      a.arrowType = a.stamina < 45 ? 'default' : this._pickAIArrow(a.isBoss);
+    // Rotate arrow in random blind-box mode (or AI next pick in Solo)
+    if (this.mode === 'solo' && pid !== 0) {
+      const ai = this.aiById.get(pid);
+      if (ai) ai.shotCount += 1;
+      a.arrowType = !a.isBoss && a.stamina < 45 ? 'default' : this._pickAIArrow(a.isBoss, a);
     } else if (this.randomModes[pid]) {
       a.arrowType = randomArrowId(false);
     }
@@ -933,12 +1291,54 @@ export class PhysicsWorld {
     };
   }
 
+  _bucklerSegment(a) {
+    if (!a.equipment?.buckler || a.bucklerHp <= 0) return null;
+    const f = a.facing || 1;
+    const s = a.scale;
+    const torso = a.parts.torso;
+    const ang = a.aiming ? a.aimAngle : f === 1 ? 0.15 : Math.PI - 0.15;
+    const cx = torso.position.x + f * 18 * s;
+    const cy = torso.position.y - 10 * s;
+    const half = 17 * s;
+    const dx = Math.sin(ang) * half * 0.25;
+    const dy = half;
+    return {
+      x1: cx - dx,
+      y1: cy - dy,
+      x2: cx + dx,
+      y2: cy + dy,
+      cx,
+      cy,
+      nx: f,
+      ny: -0.15,
+    };
+  }
+
+  _shieldSegment(a) {
+    if (!a.shieldBody || a.shieldHp <= 0) return null;
+    const b = a.shieldBody;
+    const hh = (a.shieldH || 66 * a.scale) * 0.5;
+    const cos = Math.cos(b.angle);
+    const sin = Math.sin(b.angle);
+    return {
+      x1: b.position.x + sin * hh,
+      y1: b.position.y - cos * hh,
+      x2: b.position.x - sin * hh,
+      y2: b.position.y + cos * hh,
+      cx: b.position.x,
+      cy: b.position.y,
+      nx: a.facing || -1,
+      ny: 0,
+      halfW: (a.shieldW || 14 * a.scale) * 0.5,
+    };
+  }
+
   _spawnArrow(owner, x, y, angle, speed, type, weak = false, meta = {}) {
     const arrowDef = getArrowDef(type);
     const visualScale = meta.visualScale ?? 1;
     const density = 0.0013 * clamp(arrowDef.weight || 1, 0.65, 2.0);
-    const w = type === 'mace' ? 36 : type === 'axe' ? 40 : type === 'shot' ? Math.round(32 * visualScale) : 48;
-    const h = type === 'mace' ? 12 : type === 'axe' ? 10 : 5;
+    const w = type === 'mace' ? 36 : type === 'axe' ? 40 : type === 'siege_bolt' ? 52 : type === 'shot' ? Math.round(32 * visualScale) : 48;
+    const h = type === 'mace' ? 12 : type === 'axe' ? 10 : type === 'siege_bolt' ? 9 : 5;
     const body = this.M.Bodies.rectangle(x, y, w, h, {
       collisionFilter: { group: owner.group },
       density,
@@ -960,6 +1360,7 @@ export class PhysicsWorld {
       draw: clamp(meta.draw ?? 0, 0, 1),
       baseDamage: meta.baseDamage ?? arrowDef.baseDamage,
       ownerDamageMult: owner.stats.damageMult,
+      headshotMult: owner.equipment?.visor ? 2.85 : 2.5,
       kbMult: meta.kbMult ?? null,
       visualScale,
       volleyId: meta.volleyId ?? 0,
@@ -984,8 +1385,9 @@ export class PhysicsWorld {
   _isGrounded(a) {
     const footY = Math.max(a.parts.calfL.position.y, a.parts.calfR.position.y) + 18 * a.scale;
     const fx = (a.parts.calfL.position.x + a.parts.calfR.position.x) * 0.5;
-    for (const p of this.arena.platforms) {
-      if (p.kind === 'wall') continue;
+    const list = this.wavePlatforms || this.arena.platforms;
+    for (const p of list) {
+      if (p.kind === 'wall' || p.isParapet) continue;
       const top = p.y - p.h * 0.5;
       if (fx >= p.x - p.w * 0.5 - 24 * a.scale && fx <= p.x + p.w * 0.5 + 24 * a.scale) {
         if (footY >= top - 18 * a.scale && footY <= top + 46 * a.scale) return true;
@@ -996,8 +1398,9 @@ export class PhysicsWorld {
 
   _groundYBelow(x, y, scale = 1) {
     let best = Infinity;
-    for (const p of this.arena.platforms) {
-      if (p.kind === 'wall') continue;
+    const list = this.wavePlatforms || this.arena.platforms;
+    for (const p of list) {
+      if (p.kind === 'wall' || p.isParapet) continue;
       const top = p.y - p.h * 0.5;
       if (top >= y - 12 * scale && x >= p.x - p.w * 0.5 - 14 * scale && x <= p.x + p.w * 0.5 + 14 * scale) {
         if (top < best) best = top;
@@ -1009,8 +1412,9 @@ export class PhysicsWorld {
   _getStandingPlatform(a) {
     const footY = Math.max(a.parts.calfL.position.y, a.parts.calfR.position.y) + 18 * a.scale;
     const fx = (a.parts.calfL.position.x + a.parts.calfR.position.x) * 0.5;
-    for (const p of this.arena.platforms) {
-      if (p.kind === 'wall') continue;
+    const list = this.wavePlatforms || this.arena.platforms;
+    for (const p of list) {
+      if (p.kind === 'wall' || p.isParapet) continue;
       const top = p.y - p.h * 0.5;
       if (fx >= p.x - p.w * 0.5 - 6 * a.scale && fx <= p.x + p.w * 0.5 + 6 * a.scale) {
         if (footY >= top - 10 * a.scale && footY <= top + 30 * a.scale) return p;
@@ -1028,6 +1432,7 @@ export class PhysicsWorld {
     a.nockCooldown = Math.max(0, a.nockCooldown - dt);
     a.staminaRegenDelay = Math.max(0, a.staminaRegenDelay - dt);
     a.hitKnockbackTimer = Math.max(0, a.hitKnockbackTimer - dt);
+    a.invulnTimer = Math.max(0, (a.invulnTimer || 0) - dt);
     a.sinceLastShot += dt;
 
     if (a.rapidStack > 0) {
@@ -1050,10 +1455,21 @@ export class PhysicsWorld {
       return;
     }
 
+    // Keep Boss #2's independent Tower Shield rigidly positioned in front of its torso
+    if (a.shieldBody && a.shieldHp > 0) {
+      const f = a.facing || -1;
+      const sx = a.parts.torso.position.x + f * 26 * a.scale;
+      const sy = a.parts.torso.position.y - 4 * a.scale;
+      Body.setPosition(a.shieldBody, { x: sx, y: sy });
+      Body.setVelocity(a.shieldBody, { x: 0, y: 0 });
+      Body.setAngle(a.shieldBody, clamp(wrapAngle(a.parts.torso.angle) * 0.25, -0.25, 0.25));
+      Body.setAngularVelocity(a.shieldBody, 0);
+    }
+
     a.crouching = this.winner === -1 && Boolean(inp.crouch) && Math.abs(wrapAngle(a.parts.torso.angle)) <= 0.85;
 
     // Layer 1 & 2: Time-gated draw progress + gentle hold drain.
-    const wantsAim = this.winner === -1 && inp.aim && a.exhaustedLock <= 0 && a.nockCooldown <= 0;
+    const wantsAim = this.winner === -1 && inp.aim && a.exhaustedLock <= 0 && a.nockCooldown <= 0 && a.stunTimer <= 0.05;
     if (wantsAim) {
       const targetDraw = clamp(inp.pwr, 0, 1);
       a.aiming = true;
@@ -1085,7 +1501,7 @@ export class PhysicsWorld {
         a.stamina = 0;
         a.exhaustedLock = 0.45;
         a.tremor = 1;
-        this.inputs[a.id].aim = false;
+        inp.aim = false;
         this.shoot(a.id, a.aimAngle, true);
       }
     } else {
@@ -1099,7 +1515,7 @@ export class PhysicsWorld {
       }
     }
 
-    // Poison DoT: 4 dmg every 0.5s for 5s
+    // Poison DoT (reduced -40% by Blast Cloak)
     if (a.poisonTimer > 0) {
       a.poisonTimer = Math.max(0, a.poisonTimer - dt);
       a.poisonTick += dt;
@@ -1107,14 +1523,15 @@ export class PhysicsWorld {
         a.poisonTick -= POISON_TICK_INTERVAL;
         const px = a.parts.torso.position.x;
         const py = a.parts.torso.position.y - 20 * a.scale;
+        const pDmg = Math.round(POISON_TICK_DMG * (a.equipment?.cloak ? 0.6 : 1) * 10) / 10;
         this.events.push({
           e: 'poison',
           p: a.id,
-          dmg: POISON_TICK_DMG,
+          dmg: pDmg,
           x: Math.round(px),
           y: Math.round(py),
         });
-        this._applyDamage(a, POISON_TICK_DMG, px, py, 'poison', { suppressHitEvent: true });
+        this._applyDamage(a, pDmg, px, py, 'poison', { suppressHitEvent: true });
         if (!a.alive) return;
       }
     }
@@ -1123,13 +1540,14 @@ export class PhysicsWorld {
     if (a.electroTimer > 0) {
       a.electroTimer = Math.max(0, a.electroTimer - dt);
       a.electroTick += dt;
+      const mScale = this.baseArcherMass > 0 ? a.totalMass / this.baseArcherMass : a.scale * a.scale;
       for (const b of a.bodyList) {
         const spasm = (Math.random() - 0.5) * 0.34;
         Body.setAngularVelocity(b, clamp(b.angularVelocity + spasm, -MAX_ANGULAR_VEL, MAX_ANGULAR_VEL));
       }
       Body.applyForce(a.parts.torso, a.parts.torso.position, {
-        x: (Math.random() - 0.5) * 0.014 * a.scale * a.scale,
-        y: (Math.random() - 0.5) * 0.008 * a.scale * a.scale,
+        x: (Math.random() - 0.5) * 0.014 * mScale,
+        y: (Math.random() - 0.5) * 0.008 * mScale,
       });
       if (a.electroTick >= 0.28) {
         a.electroTick -= 0.28;
@@ -1170,6 +1588,7 @@ export class PhysicsWorld {
 
     const gUnit = GRAVITY_Y * GRAVITY_SCALE;
     const totalWeight = a.totalMass * gUnit;
+    const mScale = this.baseArcherMass > 0 ? a.totalMass / this.baseArcherMass : s * s;
 
     // Calibrated zero-hover anti-collapse buoyancy; lowers cleanly when crouching.
     const targetH = (activeCrouch ? 52 : 84) * s;
@@ -1177,7 +1596,7 @@ export class PhysicsWorld {
       const err = targetH - heightAbove;
       const lift =
         clamp(
-          totalWeight * (activeCrouch ? 0.36 : 0.5) + err * 0.00095 * s - torso.velocity.y * 0.0022 * s,
+          totalWeight * (activeCrouch ? 0.36 : 0.5) + err * 0.00095 * (mScale / Math.max(0.5, s)) - torso.velocity.y * 0.0022 * (mScale / Math.max(0.5, s)),
           0,
           totalWeight * 2.35
         ) * supportFactor;
@@ -1235,7 +1654,6 @@ export class PhysicsWorld {
       a.electroTimer <= 0 &&
       a.stunTimer <= 0
     ) {
-      const mScale = s * s;
       const dx = standPlat.x - torso.position.x;
       const safeBand = Math.max(16, standPlat.w * 0.12);
       const restore =
@@ -1245,6 +1663,127 @@ export class PhysicsWorld {
       const dampX = clamp(-torso.velocity.x * 0.0042 * mScale, -0.008 * mScale, 0.008 * mScale);
       Body.applyForce(torso, torso.position, { x: restore + dampX, y: 0 });
     }
+  }
+
+  _mitigateBuckler(target, dmg, hitX, hitY, isArmorBreaker = false) {
+    if (!target?.equipment?.buckler || target.bucklerHp <= 0) return { blocked: false, broken: false };
+    const loss = isArmorBreaker ? target.bucklerHp : Math.max(10, Math.round(dmg * 0.65));
+    target.bucklerHp = Math.max(0, Math.round((target.bucklerHp - loss) * 10) / 10);
+    if (target.bucklerHp <= 0) {
+      target.equipment.buckler = false;
+      target.bucklerHp = 0;
+      this.events.push({
+        e: 'armor_break',
+        p: target.id,
+        item: 'buckler',
+        x: Math.round(hitX),
+        y: Math.round(hitY),
+      });
+      return { blocked: !isArmorBreaker, broken: true };
+    }
+    this.events.push({
+      e: 'shield_block',
+      p: target.id,
+      item: 'buckler',
+      x: Math.round(hitX),
+      y: Math.round(hitY),
+    });
+    return { blocked: true, broken: false };
+  }
+
+  _damageBossShield(boss, dmg, hitX, hitY) {
+    if (!boss || !boss.shieldBody || boss.shieldHp <= 0) return false;
+    const loss = Math.max(0, Number(dmg) || 0);
+    boss.shieldHp = Math.max(0, Math.round((boss.shieldHp - loss) * 10) / 10);
+    if (boss.shieldHp <= 0) {
+      boss.shieldHp = 0;
+      this.shieldByBodyId.delete(boss.shieldBody.id);
+      this.M.Composite.remove(this.engine.world, boss.shieldBody);
+      boss.shieldBody = null;
+      boss.stunTimer = Math.max(boss.stunTimer, 1.2);
+      boss.aiming = false;
+      boss.draw = 0;
+      boss.power = 0;
+      this.events.push({
+        e: 'armor_break',
+        p: boss.id,
+        item: 'tower_shield',
+        x: Math.round(hitX),
+        y: Math.round(hitY),
+      });
+      return true;
+    }
+    this.events.push({
+      e: 'shield_block',
+      p: boss.id,
+      item: 'tower_shield',
+      x: Math.round(hitX),
+      y: Math.round(hitY),
+    });
+    return false;
+  }
+
+  _triggerRevive(target) {
+    if (!target || target.id !== 0 || this.mode !== 'solo' || (target.extraLives || 0) <= 0) return false;
+    const { Body } = this.M;
+    target.extraLives -= 1;
+    this.playerExtraLives = target.extraLives;
+
+    const spawn = this.arena.spawns[0];
+    const tx = target.parts.torso.position.x;
+    const ty = target.parts.torso.position.y;
+    const dx = spawn.x - tx;
+    const dy = spawn.y - ty;
+    for (const b of target.bodyList) {
+      Body.setPosition(b, { x: b.position.x + dx, y: b.position.y + dy });
+      Body.setVelocity(b, { x: 0, y: 0 });
+      Body.setAngularVelocity(b, 0);
+      Body.setAngle(b, 0);
+    }
+
+    target.hp = Math.round(target.stats.maxHp * 0.60);
+    target.stamina = target.stats.maxStamina;
+    target.exhaustedLock = 0;
+    target.stunTimer = 0;
+    target.poisonTimer = 0;
+    target.electroTimer = 0;
+    target.burnTimer = 0;
+    target.invulnTimer = 1.5;
+    target.alive = true;
+    target.aiming = false;
+    target.draw = 0;
+    target.power = 0;
+    this.soloCarryHp = target.hp;
+
+    // Remove stuck arrows & balloons attached to P1
+    this.stuckArrows = this.stuckArrows.filter((s) => s.targetArcherId !== 0);
+    this.balloons = this.balloons.filter((bl) => bl.archerId !== 0);
+
+    // Clear nearby incoming arrows with a protective shockwave
+    for (const arrow of this.flyingArrows) {
+      if (arrow.removed || arrow.ownerId === 0) continue;
+      const adx = arrow.body.position.x - spawn.x;
+      const ady = arrow.body.position.y - spawn.y;
+      const d = Math.hypot(adx, ady);
+      if (d < 260 && d > 1) {
+        Body.setVelocity(arrow.body, {
+          x: (adx / d) * 16,
+          y: (ady / d) * 10 - 5,
+        });
+        arrow.deflected = true;
+        arrow.deflectCooldown = 0.5;
+      }
+    }
+
+    this.events.push({
+      e: 'player_revive',
+      p: 0,
+      lives: target.extraLives,
+      hp: Math.round(target.hp),
+      x: Math.round(spawn.x),
+      y: Math.round(spawn.y),
+    });
+    return true;
   }
 
   _mitigateChestplate(target, dmg, hitX, hitY, isArmorBreaker = false) {
@@ -1283,6 +1822,8 @@ export class PhysicsWorld {
 
   _applyDamage(target, amount, x, y, reason, opts = {}) {
     if (!target || !target.alive) return 0;
+    if (this.mode === 'solo' && target.id === 0 && this.winner === 0) return 0;
+    if ((target.invulnTimer || 0) > 0 && reason !== 'cliff') return 0;
     const dmg = Math.max(0, Number(amount) || 0);
     const prevHp = target.hp;
     target.hp = Math.max(0, Math.round((target.hp - dmg) * 10) / 10);
@@ -1312,6 +1853,11 @@ export class PhysicsWorld {
     }
 
     const killingBlow = target.hp <= 0;
+    if (killingBlow && target.id === 0 && this.mode === 'solo' && (target.extraLives || 0) > 0) {
+      this._triggerRevive(target);
+      return dealt;
+    }
+
     if ((reason === 'headshot' && !opts.helmetBlocked) || killingBlow) {
       if (reason !== 'cliff') {
         this._triggerDramaticSlowMo();
@@ -1326,6 +1872,50 @@ export class PhysicsWorld {
       target.burnTimer = 0;
       target.aiming = false;
       target.power = 0;
+      target.deathTimer = 0;
+      if (target.shieldBody) {
+        this.shieldByBodyId.delete(target.shieldBody.id);
+        this.M.Composite.remove(this.engine.world, target.shieldBody);
+        target.shieldBody = null;
+        target.shieldHp = 0;
+      }
+
+      if (this.mode === 'solo' && target.id !== 0) {
+        this.kills += 1;
+        this.scores[0] = this.kills;
+        const isBoss = Boolean(target.isBoss);
+        if (isBoss) {
+          this.bossesKilled += 1;
+        }
+        const baseBounty = isBoss ? getBossKillGold(this.wave) : getMinionKillGold(this.wave);
+        const hsBonus = reason === 'headshot' ? HEADSHOT_BOUNTY : 0;
+        const totalBounty = baseBounty + hsBonus;
+        this.waveGoldEarned += totalBounty;
+        this.events.push({
+          e: 'gold_gain',
+          p: 0,
+          amt: totalBounty,
+          reason: isBoss ? 'boss_kill' : reason === 'headshot' ? 'headshot_kill' : 'kill',
+          x: Math.round(x),
+          y: Math.round(y),
+        });
+
+        // Clear enemy queue check: win wave only when all alive enemies are dead AND queue is empty
+        const aliveEnemies = this.archers.filter((a) => a.id !== 0 && a.alive).length;
+        if (aliveEnemies === 0 && this.enemyQueue.length === 0 && this.winner === -1) {
+          const p0 = this._getArcherById(0);
+          if (p0) {
+            p0.poisonTimer = 0;
+            p0.burnTimer = 0;
+            p0.electroTimer = 0;
+            this.soloCarryHp = clamp(p0.hp, 1, p0.stats.maxHp);
+          }
+          const label = reason === 'headshot' ? '爆头绝杀' : isBoss ? '击破BOSS' : '波次清空';
+          this._finishRound(0, label, { skipKillInc: true });
+        }
+        return dealt;
+      }
+
       if (this.winner === -1) {
         const winId = target.id === 0 ? 1 : 0;
         const label =
@@ -1346,7 +1936,7 @@ export class PhysicsWorld {
     return dealt;
   }
 
-  _finishRound(winnerId, reason) {
+  _finishRound(winnerId, reason, opts = {}) {
     this.winner = winnerId;
     this.winReason = reason;
 
@@ -1372,8 +1962,17 @@ export class PhysicsWorld {
     } else {
       // Solo Endless mode
       if (winnerId === 0) {
-        this.kills += 1;
-        this.scores[0] = this.kills;
+        if (!opts.skipKillInc) {
+          this.kills += 1;
+          this.scores[0] = this.kills;
+        }
+        const p0 = this._getArcherById(0);
+        if (p0) {
+          p0.poisonTimer = 0;
+          p0.burnTimer = 0;
+          p0.electroTimer = 0;
+          this.soloCarryHp = clamp(p0.hp, 1, p0.stats.maxHp);
+        }
         this.events.push({
           e: 'round_win',
           winner: 0,
@@ -1449,6 +2048,42 @@ export class PhysicsWorld {
     if (this.arrowByBodyId.has(other.id)) return;
     if (arrow.hitCooldown > 0) return;
 
+    // Boss #2 Tower Shield collision handling
+    const shieldBoss = this.shieldByBodyId?.get(other.id);
+    if (shieldBoss) {
+      if (arrow.ownerId === shieldBoss.id && !arrow.deflected) return;
+      const hitX = arrow.body.position.x + Math.cos(arrow.body.angle) * 18;
+      const hitY = arrow.body.position.y + Math.sin(arrow.body.angle) * 18;
+      const isHeavyBreaker = arrow.type === 'axe' || arrow.type === 'mace';
+      const isStickHeavy = arrow.type === 'tnt' || arrow.type === 'chainsaw' || arrow.type === 'cracker';
+      if (isHeavyBreaker) {
+        this._damageBossShield(shieldBoss, 55, hitX, hitY);
+        if (arrow.type === 'mace') {
+          this._bounceMace(arrow, arrow.body.velocity.x, arrow.body.velocity.y);
+        } else {
+          this._removeFlyingArrow(arrow);
+        }
+        return;
+      }
+      if (isStickHeavy) {
+        this._damageBossShield(shieldBoss, arrow.type === 'chainsaw' ? 42 : 12, hitX, hitY);
+        this._stickArrow(arrow, other, hitX, hitY, arrow.body.angle, shieldBoss.id, 'tower_shield');
+        this._removeFlyingArrow(arrow);
+        return;
+      }
+      // Regular / tactical arrows spark and bounce off Tower Shield (0 Boss HP dmg, 6 chip)
+      this._damageBossShield(shieldBoss, 6, hitX, hitY);
+      this.M.Body.setVelocity(arrow.body, {
+        x: clamp(-arrow.body.velocity.x * 0.55 + (shieldBoss.facing || -1) * 3.5, -18, 18),
+        y: clamp(-arrow.body.velocity.y * 0.35 - 3.8, -14, 12),
+      });
+      this.M.Body.setAngularVelocity(arrow.body, (arrow.body.velocity.x >= 0 ? -1 : 1) * 0.3);
+      arrow.deflected = true;
+      arrow.deflectCooldown = 0.28;
+      arrow.hitCooldown = 0.16;
+      return;
+    }
+
     const partInfo = this.partByBodyId.get(other.id);
     if (partInfo && partInfo.archerId === arrow.ownerId && !arrow.deflected) return;
     if (arrow.deflected && arrow.deflectCooldown > 0) return;
@@ -1461,19 +2096,53 @@ export class PhysicsWorld {
     const hitY = arrow.body.position.y + Math.sin(arrow.body.angle) * 18;
     const vx = arrow.body.velocity.x;
     const vy = arrow.body.velocity.y;
-    const speed = Math.hypot(vx, vy);
 
     if (partInfo) {
-      const target = this.archers[partInfo.archerId];
+      const target = this._getArcherById(partInfo.archerId);
+      if (!target || target.removed) {
+        this._removeFlyingArrow(arrow);
+        return;
+      }
       const part = partInfo.part;
       const isHead = part === 'head';
       const isTorso = part === 'torso';
+      const isLeg = part === 'thighL' || part === 'calfL' || part === 'thighR' || part === 'calfR';
+      const isArm = part === 'upperArmF' || part === 'lowerArmF' || part === 'upperArmB' || part === 'lowerArmB';
 
-      const zoneMult = isHead ? 2.5 : isTorso ? 1.0 : 0.6;
+      // Buckler frontal guard check for torso / front upper arm
+      const isArmorBreaker = BUCKLER_SHATTER_ARROWS.has(arrow.type);
+      const isFromFront = (target.facing === 1 && vx < 0) || (target.facing === -1 && vx > 0);
+      if (
+        (isTorso || part === 'upperArmF') &&
+        isFromFront &&
+        target.equipment?.buckler &&
+        target.bucklerHp > 0 &&
+        (DEFLECTABLE_ARROWS.has(arrow.type) || isArmorBreaker)
+      ) {
+        const bRes = this._mitigateBuckler(target, arrow.baseDamage ?? arrowDef.baseDamage, hitX, hitY, isArmorBreaker);
+        if (bRes.blocked && !isArmorBreaker) {
+          this.M.Body.setVelocity(arrow.body, {
+            x: clamp(-vx * 0.58 + (target.facing || 1) * 3.8, -18, 18),
+            y: clamp(-vy * 0.35 - 3.6, -14, 12),
+          });
+          this.M.Body.setAngularVelocity(arrow.body, (vx >= 0 ? -1 : 1) * 0.32);
+          arrow.deflected = true;
+          arrow.deflectCooldown = 0.25;
+          arrow.hitCooldown = 0.16;
+          return;
+        }
+      }
+
+      const zoneMult = isHead ? (arrow.headshotMult ?? 2.5) : isTorso ? 1.0 : 0.6;
       const d = clamp(arrow.draw ?? 0, 0, 1);
       const dmgScale = 0.28 + 0.72 * Math.pow(d, 1.6);
       let dmg = (arrow.baseDamage ?? arrowDef.baseDamage) * dmgScale * zoneMult * (arrow.ownerDamageMult ?? 1);
       if (arrow.weak) dmg *= 0.45;
+
+      // Greaves: -45% damage on limbs/lower legs (no jump height penalty)
+      if ((isLeg || isArm) && target.equipment?.greaves) {
+        dmg *= 0.55;
+      }
 
       // Helmet protection check on headshot
       let helmetBlocked = false;
@@ -1509,16 +2178,16 @@ export class PhysicsWorld {
       }
 
       // Chestplate mitigation on torso hit (40% reduction, 2-hit shatter on axe/mace)
-      const isArmorBreaker = HELMET_SHATTER_ARROWS.has(arrow.type);
+      const isChestBreaker = HELMET_SHATTER_ARROWS.has(arrow.type);
       const hadChestplate = Boolean(isTorso && target.equipment.chestplate && target.chestplateHp > 0);
       if (hadChestplate) {
-        dmg = this._mitigateChestplate(target, dmg, hitX, hitY, isArmorBreaker);
+        dmg = this._mitigateChestplate(target, dmg, hitX, hitY, isChestBreaker);
       }
 
       // Disable standing soft-anchor for 0.9s so knockback can cleanly ring-out enemies
-      target.hitKnockbackTimer = Math.max(target.hitKnockbackTimer, 0.9);
+      target.hitKnockbackTimer = Math.max(target.hitKnockbackTimer, target.isBoss ? 0.45 : 0.9);
 
-      // Knockback impulse (nonlinear draw scaling + same-volley multi-hit decay)
+      // Knockback impulse (nonlinear draw scaling + same-volley multi-hit decay + Boss resilience + Greaves)
       const kbScale = 0.22 + 0.78 * Math.pow(d, 1.5);
       let volleyKbMult = 1;
       if (arrow.volleyId > 0) {
@@ -1532,23 +2201,36 @@ export class PhysicsWorld {
       let knockScale = isHead ? 0.011 : isTorso ? 0.0085 : 0.006;
       if (arrow.type === 'mace') knockScale *= 2.05;
       else if (arrow.type === 'axe') knockScale *= 1.55;
+      else if (arrow.type === 'siege_bolt') knockScale *= 2.25;
       else if (arrow.type === 'shot') knockScale *= (arrow.kbMult ?? 0.55);
-      if (hadChestplate && !isArmorBreaker) knockScale *= 0.55;
+      if (hadChestplate && !isChestBreaker) knockScale *= 0.55;
+      if (isLeg && target.equipment?.greaves) knockScale *= 0.35;
+      if (target.isBoss) {
+        const isHeavyArrow = arrow.type === 'mace' || arrow.type === 'axe' || arrow.type === 'siege_bolt';
+        knockScale *= isHeavyArrow ? (target.bossSpec?.heavyKbMult ?? 0.45) : (target.bossSpec?.kbMult ?? 0.30);
+      }
       knockScale *= kbScale * volleyKbMult;
 
       const bootKb = target.equipment.boots ? 0.55 : 1;
-      const kbY = (arrow.type === 'mace' ? -0.022 : -0.012) * kbScale * volleyKbMult;
+      const bossKbY = target.isBoss ? 0.30 : 1;
+      const kbY = (arrow.type === 'mace' ? -0.022 : arrow.type === 'siege_bolt' ? -0.006 : -0.012) * kbScale * volleyKbMult * bossKbY;
       this.M.Body.applyForce(other, { x: hitX, y: hitY }, {
         x: vx * knockScale * bootKb,
         y: (vy * knockScale + kbY) * bootKb,
       });
 
-      target.stunTimer = Math.max(
-        target.stunTimer,
-        arrow.type === 'mace' ? 0.65 : isHead && !helmetBlocked ? 0.72 : 0.34
-      );
+      const stunBase = arrow.type === 'mace' || arrow.type === 'siege_bolt'
+        ? 0.65
+        : isHead && !helmetBlocked
+          ? 0.72
+          : isLeg && target.equipment?.greaves
+            ? 0.08
+            : 0.34;
+      target.stunTimer = Math.max(target.stunTimer, target.isBoss ? stunBase * 0.45 : stunBase);
+      if (isLeg && target.equipment?.greaves) {
+        this.M.Body.setAngularVelocity(other, clamp(other.angularVelocity * 0.35, -0.18, 0.18));
+      }
 
-      // Blood splat event for decals & spray (skip if helmet blocked a light hit? Still tiny drop on dmg, big on flesh!)
       if (!helmetBlocked) {
         this.events.push({
           e: 'blood_splat',
@@ -1592,7 +2274,7 @@ export class PhysicsWorld {
       } else if (arrow.type === 'balloon') {
         this._attachBalloon(other, partInfo.archerId, hitX, hitY);
       } else if (arrow.type === 'vampire') {
-        const owner = this.archers[arrow.ownerId];
+        const owner = this._getArcherById(arrow.ownerId);
         if (owner && owner.alive && dealt > 0) {
           const rawHeal = Math.min(25, dealt * 0.65);
           const heal = Math.min(owner.stats.maxHp - owner.hp, rawHeal);
@@ -1674,11 +2356,11 @@ export class PhysicsWorld {
       fuseElapsed: 0,
       fuseRatio: 0,
       tntTickAcc: 0,
-      activeTimer: arrow.type === 'chainsaw' ? CHAINSAW_DURATION : 0,
+      activeTimer: arrow.type === 'chainsaw' ? CHAINSAW_DURATION : arrow.type === 'cracker' ? CRACKER_SPLIT_DELAY : 0,
       grindAcc: 0,
     };
     this.stuckArrows.push(stuck);
-    if (this.stuckArrows.length > MAX_STUCK_ARROWS) {
+    while (this.stuckArrows.length > MAX_STUCK_ARROWS) {
       this.stuckArrows.shift();
     }
   }
@@ -1761,12 +2443,15 @@ export class PhysicsWorld {
 
     // Blast & hurt EVERY archer in radius (including shooter!)
     for (const a of this.archers) {
+      if (a.removed) continue;
+      const cloakDmgMult = a.equipment?.cloak ? 0.6 : 1;
+      const cloakKbMult = a.equipment?.cloak ? 0.65 : 1;
       const dx = a.parts.torso.position.x - x;
       const dy = a.parts.torso.position.y - y;
       const d = Math.hypot(dx, dy);
       if (d < radius + 36) {
         const falloff = clamp(1 - d / (radius + 36), 0.15, 1);
-        const dmg = maxDmg * falloff;
+        const dmg = maxDmg * falloff * cloakDmgMult;
         if (a.alive) {
           this.events.push({
             e: 'blood_splat',
@@ -1781,22 +2466,32 @@ export class PhysicsWorld {
           });
           this._applyDamage(a, dmg, a.parts.torso.position.x, a.parts.torso.position.y - 18, 'explosion');
         }
-        a.stunTimer = Math.max(a.stunTimer, stunMax * falloff);
-        a.hitKnockbackTimer = Math.max(a.hitKnockbackTimer, 0.9);
+        a.stunTimer = Math.max(a.stunTimer, stunMax * falloff * (a.isBoss ? 0.5 : 1));
+        a.hitKnockbackTimer = Math.max(a.hitKnockbackTimer, a.isBoss ? 0.45 : 0.9);
+      }
+
+      // Explosions also heavily damage Boss #2's Tower Shield
+      if (a.shieldBody && a.shieldHp > 0) {
+        const sd = Math.hypot(a.shieldBody.position.x - x, a.shieldBody.position.y - y);
+        if (sd < radius + 28) {
+          const sFall = clamp(1 - sd / (radius + 28), 0.25, 1);
+          this._damageBossShield(a, 65 * sFall, a.shieldBody.position.x, a.shieldBody.position.y);
+        }
       }
 
       const bootKb = a.equipment.boots ? 0.55 : 1;
+      const bossKb = a.isBoss ? 0.35 : 1;
       for (const body of a.bodyList) {
         const bdx = body.position.x - x;
         const bdy = body.position.y - y;
         const bd = Math.hypot(bdx, bdy);
         if (bd < radius + 24 && bd > 0.5) {
-          a.hitKnockbackTimer = Math.max(a.hitKnockbackTimer, 0.9);
+          a.hitKnockbackTimer = Math.max(a.hitKnockbackTimer, a.isBoss ? 0.45 : 0.9);
           const fall = 1 - bd / (radius + 24);
-          const f = fall * maxForce * bootKb;
+          const f = fall * maxForce * bootKb * cloakKbMult * bossKb;
           this.M.Body.applyForce(body, body.position, {
             x: (bdx / bd) * f,
-            y: (bdy / bd) * f + upForce * fall * bootKb,
+            y: (bdy / bd) * f + upForce * fall * bootKb * cloakKbMult * bossKb,
           });
         }
       }
@@ -1874,23 +2569,53 @@ export class PhysicsWorld {
           this.stuckArrows.splice(i, 1);
           this._triggerExplosion(wx, wy, TNT_EXPLOSION_RADIUS, TNT_MAX_DMG, TNT_MAX_FORCE, 0, { upForce: TNT_UP_FORCE, stunMax: TNT_STUN_MAX });
         }
+      } else if (s.type === 'cracker') {
+        s.fuseElapsed += dt;
+        s.fuseRatio = clamp(s.fuseElapsed / CRACKER_SPLIT_DELAY, 0, 1);
+        if (s.fuseElapsed >= CRACKER_SPLIT_DELAY) {
+          const [wx, wy] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
+          this.stuckArrows.splice(i, 1);
+          this.events.push({
+            e: 'cracker_pop',
+            x: Math.round(wx),
+            y: Math.round(wy),
+          });
+          // Eject 3 bouncing mini-crackers that detonate after 0.7s
+          const spreads = [-4.2, 0, 4.2];
+          for (const vxBase of spreads) {
+            this.miniCrackers.push({
+              id: this.nextMiniCrackerId++,
+              x: wx,
+              y: wy - 8,
+              vx: vxBase + (Math.random() - 0.5) * 1.4,
+              vy: -6.2 - Math.random() * 1.8,
+              fuse: 0,
+              fuseMax: MINI_CRACKER_FUSE,
+            });
+          }
+        }
       } else if (s.type === 'chainsaw' && s.activeTimer > 0) {
         s.activeTimer = Math.max(0, s.activeTimer - dt);
         s.grindAcc += dt;
         if (s.grindAcc >= CHAINSAW_TICK_INTERVAL) {
           s.grindAcc -= CHAINSAW_TICK_INTERVAL;
           const [wx, wy] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
-          const target = s.targetArcherId >= 0 ? this.archers[s.targetArcherId] : null;
-          if (target && target.alive) {
+          const target = s.targetArcherId >= 0 ? this._getArcherById(s.targetArcherId) : null;
+          if (s.targetPart === 'tower_shield' && target) {
+            this._damageBossShield(target, 14, wx, wy);
+            this.events.push({ e: 'chainsaw_tick', p: target.id, dmg: 0, x: Math.round(wx), y: Math.round(wy) });
+          } else if (target && target.alive) {
             target.hitKnockbackTimer = Math.max(target.hitKnockbackTimer, 0.9);
             const bootKb = target.equipment.boots ? 0.55 : 1;
+            const cloakMult = target.equipment?.cloak ? 0.6 : 1;
+            const rawTick = CHAINSAW_TICK_DMG * cloakMult;
             const dmg =
               s.targetPart === 'torso'
-                ? this._mitigateChestplate(target, CHAINSAW_TICK_DMG, wx, wy, false)
-                : CHAINSAW_TICK_DMG;
+                ? this._mitigateChestplate(target, rawTick, wx, wy, false)
+                : rawTick;
             this.M.Body.applyForce(s.targetBody, { x: wx, y: wy }, {
-              x: (Math.random() - 0.5) * 0.02 * bootKb,
-              y: (-0.008 + (Math.random() - 0.5) * 0.012) * bootKb,
+              x: (Math.random() - 0.5) * 0.02 * bootKb * (target.isBoss ? 0.3 : 1),
+              y: (-0.008 + (Math.random() - 0.5) * 0.012) * bootKb * (target.isBoss ? 0.3 : 1),
             });
             this.events.push({
               e: 'chainsaw_tick',
@@ -1925,6 +2650,35 @@ export class PhysicsWorld {
     }
   }
 
+  _updateMiniCrackers(dt) {
+    const plats = this.wavePlatforms || this.arena.platforms;
+    const g = 16.5;
+    for (let i = this.miniCrackers.length - 1; i >= 0; i--) {
+      const ck = this.miniCrackers[i];
+      ck.fuse += dt;
+      ck.vy += g * dt;
+      ck.x += ck.vx * 60 * dt;
+      ck.y += ck.vy * 60 * dt;
+
+      for (const p of plats) {
+        if (p.isParapet) continue;
+        const top = p.y - p.h * 0.5;
+        if (ck.x >= p.x - p.w * 0.5 && ck.x <= p.x + p.w * 0.5 && ck.y >= top - 6 && ck.y <= top + 16 && ck.vy > 0) {
+          ck.y = top - 6;
+          ck.vy = -Math.max(2.0, Math.abs(ck.vy) * 0.52);
+          ck.vx *= 0.85;
+        }
+      }
+
+      if (ck.fuse >= ck.fuseMax) {
+        this.miniCrackers.splice(i, 1);
+        this._triggerExplosion(ck.x, ck.y, MINI_CRACKER_RADIUS, MINI_CRACKER_DMG, MINI_CRACKER_FORCE, 1, { upForce: -0.01, stunMax: 0.25 });
+      } else if (ck.y > ABYSS_Y + 60) {
+        this.miniCrackers.splice(i, 1);
+      }
+    }
+  }
+
   _updateBalloons(dt) {
     const { Body } = this.M;
     for (let i = this.balloons.length - 1; i >= 0; i--) {
@@ -1936,14 +2690,15 @@ export class PhysicsWorld {
       bl.x += (targetX - bl.x) * clamp(dt * 12, 0, 1);
       bl.y += (targetY - bl.y) * clamp(dt * 12, 0, 1);
 
-      // Smoothly lift ragdoll slowly off the stone platform with real upward buoyancy (boots halve lift)
-      const blOwner = bl.archerId >= 0 ? this.archers[bl.archerId] : null;
+      // Smoothly lift ragdoll slowly off the stone platform with real upward buoyancy (boots -50%, Boss -80%)
+      const blOwner = bl.archerId >= 0 ? this._getArcherById(bl.archerId) : null;
       const bootBalloon = blOwner?.equipment?.boots ? 0.5 : 1;
+      const bossBalloon = blOwner?.isBoss ? (blOwner.bossSpec?.balloonLiftMult ?? 0.20) : 1;
       const vyUp = Math.max(0, -bl.targetBody.velocity.y);
       const damp = clamp(1 - vyUp / 3.4, 0.18, 1);
       Body.applyForce(bl.targetBody, { x: ax, y: ay }, {
-        x: Math.sin(this.time * 1.8 + bl.id) * 0.00045 * bootBalloon,
-        y: -bl.lift * damp * bootBalloon,
+        x: Math.sin(this.time * 1.8 + bl.id) * 0.00045 * bootBalloon * bossBalloon,
+        y: -bl.lift * damp * bootBalloon * bossBalloon,
       });
 
       // Auto-pop at very high altitude or timeout
@@ -1973,10 +2728,48 @@ export class PhysicsWorld {
       const ax = arrow.body.position.x;
       const ay = arrow.body.position.y;
 
-      // 1. Bow Deflection check for light/normal enemy arrows
+      // 1a. Boss #2 Tower Shield segment sweep check (blocks regular/tactical arrows cleanly even at high speed)
+      if (!arrow.deflected && arrow.life > 0.02) {
+        let hitShield = false;
+        for (const defender of this.archers) {
+          if (defender.id === arrow.ownerId || !defender.alive || !defender.shieldBody || defender.shieldHp <= 0) continue;
+          const sh = this._shieldSegment(defender);
+          if (!sh) continue;
+          const d = distSegmentToSegment(arrow.prevX, arrow.prevY, ax, ay, sh.x1, sh.y1, sh.x2, sh.y2);
+          if (d < sh.halfW + 6) {
+            hitShield = true;
+            this._onArrowHit(arrow, defender.shieldBody);
+            break;
+          }
+        }
+        if (hitShield && arrow.removed) continue;
+      }
+
+      // 1b. Buckler frontal segment sweep & Bow Deflection check (siege_bolt bypasses bow deflection!)
       if (!arrow.deflected && arrow.life > 0.04 && DEFLECTABLE_ARROWS.has(arrow.type)) {
         for (const defender of this.archers) {
           if (defender.id === arrow.ownerId || !defender.alive) continue;
+          const vx = arrow.body.velocity.x;
+          const vy = arrow.body.velocity.y;
+          const isFromFront = (defender.facing === 1 && vx < 0) || (defender.facing === -1 && vx > 0);
+          const bk = isFromFront ? this._bucklerSegment(defender) : null;
+          if (bk) {
+            const db = distSegmentToSegment(arrow.prevX, arrow.prevY, ax, ay, bk.x1, bk.y1, bk.x2, bk.y2);
+            if (db < 11 * defender.scale) {
+              const res = this._mitigateBuckler(defender, arrow.baseDamage ?? 18, bk.cx, bk.cy, false);
+              if (res.blocked) {
+                Body.setVelocity(arrow.body, {
+                  x: clamp(-vx * 0.58 + bk.nx * 4.2, -20, 20),
+                  y: clamp(-vy * 0.35 - 3.8, -18, 14),
+                });
+                Body.setAngularVelocity(arrow.body, (vx >= 0 ? -1 : 1) * 0.32);
+                arrow.deflected = true;
+                arrow.deflectCooldown = 0.25;
+                break;
+              }
+            }
+          }
+
           const bow = this._bowSegment(defender);
           const d = distSegmentToSegment(
             arrow.prevX,
@@ -1989,8 +2782,6 @@ export class PhysicsWorld {
             bow.y2
           );
           if (d < (defender.equipment.longbow ? 14.85 : 11) * defender.scale) {
-            const vx = arrow.body.velocity.x;
-            const vy = arrow.body.velocity.y;
             const speed = Math.hypot(vx, vy);
             if (speed > 2) {
               const reflectX = -vx * 0.62 + bow.nx * 4.5 + (Math.random() - 0.5) * 2.4;
@@ -2093,15 +2884,24 @@ export class PhysicsWorld {
           }
         }
 
-        // Slight homing curve toward helmeted enemy (r = 210)
-        const foe = this.archers[arrow.ownerId === 0 ? 1 : 0];
-        if (foe && foe.alive && foe.helmet > 0) {
+        // Slight homing curve toward nearest helmeted enemy (r = 210)
+        let foe = null;
+        let foeDist = 210;
+        for (const cand of this.archers) {
+          if (cand.id === arrow.ownerId || !cand.alive || cand.helmet <= 0) continue;
+          const d = Math.hypot(cand.parts.head.position.x - ax, cand.parts.head.position.y - ay);
+          if (d < foeDist) {
+            foeDist = d;
+            foe = cand;
+          }
+        }
+        if (foe) {
           const hx = foe.parts.head.position.x;
           const hy = foe.parts.head.position.y;
           const dx = hx - ax;
           const dy = hy - ay;
-          const d = Math.hypot(dx, dy);
-          if (d < 210 && d > 8) {
+          const d = foeDist;
+          if (d > 8) {
             const vx = arrow.body.velocity.x;
             const vy = arrow.body.velocity.y;
             const spd = Math.hypot(vx, vy);
@@ -2144,10 +2944,18 @@ export class PhysicsWorld {
         const lx2 = ax + dx;
         const ly2 = ay + dy;
 
-        // Burn enemies touching beams (cooldown 0.22s)
+        // Burn enemies (or Boss #2 Tower Shield) touching beams
         if (arrow.laserCooldown <= 0) {
           for (const foe of this.archers) {
             if (foe.id === arrow.ownerId || !foe.alive) continue;
+            if (foe.shieldBody && foe.shieldHp > 0) {
+              const ds = distPointToSegment(foe.shieldBody.position.x, foe.shieldBody.position.y, lx1, ly1, lx2, ly2);
+              if (ds < 32 * foe.scale) {
+                arrow.laserCooldown = LASER_HIT_COOLDOWN;
+                this._damageBossShield(foe, 28, foe.shieldBody.position.x, foe.shieldBody.position.y);
+                break;
+              }
+            }
             let burned = false;
             for (const partName of PART_NAMES) {
               const b = foe.parts[partName];
@@ -2156,15 +2964,17 @@ export class PhysicsWorld {
               if (d < pr + 6) {
                 arrow.laserCooldown = LASER_HIT_COOLDOWN;
                 foe.burnTimer = Math.max(foe.burnTimer, 0.55);
-                foe.hitKnockbackTimer = Math.max(foe.hitKnockbackTimer, 0.9);
+                foe.hitKnockbackTimer = Math.max(foe.hitKnockbackTimer, foe.isBoss ? 0.45 : 0.9);
                 const bootKb = foe.equipment.boots ? 0.55 : 1;
+                const cloakMult = foe.equipment?.cloak ? 0.6 : 1;
+                const rawBurn = LASER_BURN_DMG * cloakMult;
                 const dmg =
                   partName === 'torso'
-                    ? this._mitigateChestplate(foe, LASER_BURN_DMG, b.position.x, b.position.y, false)
-                    : LASER_BURN_DMG;
+                    ? this._mitigateChestplate(foe, rawBurn, b.position.x, b.position.y, false)
+                    : rawBurn;
                 Body.applyForce(b, b.position, {
-                  x: (b.position.x - ax) * 0.00018 * bootKb,
-                  y: -0.006 * bootKb,
+                  x: (b.position.x - ax) * 0.00018 * bootKb * (foe.isBoss ? 0.3 : 1),
+                  y: -0.006 * bootKb * (foe.isBoss ? 0.3 : 1),
                 });
                 this.events.push({
                   e: 'laser_burn',
@@ -2228,13 +3038,32 @@ export class PhysicsWorld {
     return WORLD_W * 0.5 + (Math.random() - 0.5) * 90;
   }
 
+  _spawnAerialBomb(x) {
+    this.apples.push({
+      id: this.nextPickupId++,
+      type: 'bomb',
+      x,
+      y: -28,
+      vx: (Math.random() - 0.5) * 32,
+      vy: 20 + Math.random() * 18,
+      ay: PICKUP_WORLD_GRAVITY * 0.115,
+      lr: 1,
+    });
+  }
+
   _updatePickups(dt) {
     this.pickupTimer -= dt;
-    if (this.pickupTimer <= 0 && this.apples.length < 3 && this.winner === -1) {
-      this.pickupTimer = 4.0 + Math.random() * 1.8;
+    const isSolo = this.mode === 'solo';
+    if (this.pickupTimer <= 0 && this.apples.length < (isSolo ? 4 : 3) && this.winner === -1) {
+      if (isSolo) {
+        this.pickupTimer = getSoloPickupInterval(this.wave);
+      } else {
+        this.pickupTimer = 4.0 + Math.random() * 1.8;
+      }
       const r = Math.random();
-      const type =
-        r < 0.3
+      const type = isSolo
+        ? rollSoloPickupType(r)
+        : r < 0.3
           ? 'red_apple'
           : r < 0.56
             ? 'green_apple'
@@ -2258,6 +3087,7 @@ export class PhysicsWorld {
       });
     }
 
+    const plats = this.wavePlatforms || this.arena.platforms;
     for (let i = this.apples.length - 1; i >= 0; i--) {
       const ap = this.apples[i];
       ap.vy += ap.ay * dt;
@@ -2266,8 +3096,8 @@ export class PhysicsWorld {
 
       // Collide falling pickups with floating stone slabs
       let detonated = false;
-      for (const plat of this.arena.platforms) {
-        if (plat.kind === 'wall') continue;
+      for (const plat of plats) {
+        if (plat.kind === 'wall' || plat.isParapet) continue;
         const left = plat.x - plat.w * 0.5;
         const right = plat.x + plat.w * 0.5;
         const top = plat.y - plat.h * 0.5;
@@ -2321,33 +3151,78 @@ export class PhysicsWorld {
             this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5 });
             break;
           }
-          const owner = this.archers[arrow.ownerId];
+          const owner = this._getArcherById(arrow.ownerId);
+          let healAmt = 0;
+          let stamAmt = 0;
+          let gotExtraLife = false;
+          let goldAmt = 0;
           if (owner && owner.alive) {
-            if (ap.type === 'red_apple') {
-              owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
-            } else if (ap.type === 'green_apple') {
-              owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
-            } else if (ap.type === 'gold_apple') {
-              owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
-              owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
-            } else if (ap.type === 'wing_apple') {
-              owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 60) * 10) / 10);
-              owner.stamina = owner.stats.maxStamina;
-              owner.exhaustedLock = 0;
+            if (isSolo && owner.id === 0) {
+              if (ap.type === 'red_apple') {
+                healAmt = calcSoloAppleHeal(owner.stats.maxHp);
+                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
+              } else if (ap.type === 'green_apple') {
+                stamAmt = SOLO_GREEN_STAMINA;
+                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
+              } else if (ap.type === 'gold_apple') {
+                healAmt = calcSoloAppleHeal(owner.stats.maxHp);
+                stamAmt = SOLO_GREEN_STAMINA;
+                goldAmt = SOLO_GOLD_APPLE_GOLD;
+                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
+                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
+              } else if (ap.type === 'wing_apple') {
+                healAmt = SOLO_WING_HP;
+                stamAmt = SOLO_WING_STAMINA;
+                goldAmt = SOLO_WING_GOLD;
+                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
+                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
+                owner.exhaustedLock = 0;
+                if ((owner.extraLives || 0) < MAX_EXTRA_LIVES) {
+                  owner.extraLives = (owner.extraLives || 0) + 1;
+                  this.playerExtraLives = owner.extraLives;
+                  gotExtraLife = true;
+                }
+              }
+            } else {
+              // PvP (and enemy hits) keep exact baseline apple values
+              if (ap.type === 'red_apple') {
+                healAmt = 30;
+                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
+              } else if (ap.type === 'green_apple') {
+                stamAmt = 30;
+                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
+              } else if (ap.type === 'gold_apple') {
+                healAmt = 30;
+                stamAmt = 30;
+                goldAmt = 10;
+                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
+                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
+              } else if (ap.type === 'wing_apple') {
+                healAmt = 60;
+                stamAmt = owner.stats.maxStamina;
+                goldAmt = 10;
+                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 60) * 10) / 10);
+                owner.stamina = owner.stats.maxStamina;
+                owner.exhaustedLock = 0;
+              }
             }
           }
           this.events.push({
             e: 'apple',
             p: arrow.ownerId,
             kind: ap.type,
+            heal: healAmt,
+            stam: stamAmt,
+            extraLife: gotExtraLife,
+            lives: owner?.id === 0 ? (owner.extraLives || 0) : 0,
             x: Math.round(ap.x),
             y: Math.round(ap.y),
           });
-          if (ap.type === 'gold_apple' || ap.type === 'wing_apple') {
+          if (goldAmt > 0 && (!isSolo || arrow.ownerId === 0)) {
             this.events.push({
               e: 'gold_gain',
               p: arrow.ownerId,
-              amt: 10,
+              amt: goldAmt,
               reason: ap.type,
               x: Math.round(ap.x),
               y: Math.round(ap.y),
@@ -2359,114 +3234,252 @@ export class PhysicsWorld {
   }
 
   _updateAI(dt) {
-    const ai = this.ai;
-    const me = this.archers[1];
-    const foe = this.archers[0];
+    const foe = this._getArcherById(0);
+    if (!foe) return;
 
-    if (!me.alive || this.winner !== -1) {
-      this.setInput(1, { crouch: false, aim: false, ang: Math.PI, pwr: 0 });
-      return;
-    }
+    for (const me of this.archers) {
+      if (me.id === 0 || me.removed) continue;
+      const ai = this.aiById.get(me.id);
+      if (!ai) continue;
 
-    ai.dodgeCd = Math.max(0, ai.dodgeCd - dt);
-    ai.crouchTimer = Math.max(0, ai.crouchTimer - dt);
+      if (!me.alive || this.winner !== -1) {
+        ai.sniperLockTimer = 0;
+        ai.sniperLockStarted = false;
+        ai.chargeGlow = 0;
+        this.setInput(me.id, { crouch: false, aim: false, ang: Math.PI, pwr: 0 });
+        continue;
+      }
 
-    // Get-up scramble if knocked down
-    if (Math.abs(wrapAngle(me.parts.torso.angle)) > 0.85 && me.jumpCd <= 0 && me.stamina >= JUMP_COST) {
-      this.jump(1);
-    }
+      // Boss #5 Pyro Fiend: every 6s summon 2 extra accelerating aerial bombs
+      if (me.bossKey === 'pyro' && me.bossSpec?.bombSummonInterval > 0) {
+        ai.bombSummonTimer -= dt;
+        if (ai.bombSummonTimer <= 0) {
+          ai.bombSummonTimer = me.bossSpec.bombSummonInterval;
+          const bx1 = 220 + Math.random() * 300;
+          const bx2 = 560 + Math.random() * 320;
+          this._spawnAerialBomb(bx1);
+          this._spawnAerialBomb(bx2);
+          this.events.push({
+            e: 'boss_summon',
+            bossKey: 'pyro',
+            x: Math.round(me.parts.torso.position.x),
+            y: Math.round(me.parts.torso.position.y - 38 * me.scale),
+          });
+        }
+      }
 
-    // Reactive dodge: crouch under high shots or jump vertically over incoming arrows (never walk sideways).
-    if (ai.dodgeCd <= 0) {
-      for (const arrow of this.flyingArrows) {
-        if (arrow.removed || arrow.ownerId !== 0) continue;
-        if (arrow.body.velocity.x > 3.5) {
-          const dx = me.parts.torso.position.x - arrow.body.position.x;
-          const dy = Math.abs(me.parts.torso.position.y - arrow.body.position.y);
-          if (dx > 0 && dx < 290 && dy < 115 * me.scale) {
-            if (arrow.body.position.y < me.parts.torso.position.y - 8 * me.scale && Math.random() < 0.55) {
-              ai.crouchTimer = 0.5;
-              ai.dodgeCd = 0.9;
-            } else if (me.stamina >= JUMP_COST + 18) {
-              this.jump(1);
-              ai.dodgeCd = me.isBoss ? 1.35 : 1.05;
+      ai.dodgeCd = Math.max(0, ai.dodgeCd - dt);
+      ai.crouchTimer = Math.max(0, ai.crouchTimer - dt);
+
+      // Get-up scramble if knocked down
+      if (Math.abs(wrapAngle(me.parts.torso.angle)) > 0.85 && me.jumpCd <= 0 && me.stamina >= JUMP_COST) {
+        this.jump(me.id);
+      }
+
+      // Reactive dodge: crouch under high shots or jump vertically over incoming arrows
+      if (ai.dodgeCd <= 0 && me.bossKey !== 'bulwark' && me.bossKey !== 'sniper') {
+        for (const arrow of this.flyingArrows) {
+          if (arrow.removed || arrow.ownerId !== 0) continue;
+          if (arrow.body.velocity.x > 3.5) {
+            const dx = me.parts.torso.position.x - arrow.body.position.x;
+            const dy = Math.abs(me.parts.torso.position.y - arrow.body.position.y);
+            if (dx > 0 && dx < 290 && dy < 115 * me.scale) {
+              if (arrow.body.position.y < me.parts.torso.position.y - 8 * me.scale && Math.random() < 0.55) {
+                ai.crouchTimer = 0.5;
+                ai.dodgeCd = 0.9;
+              } else if (me.stamina >= JUMP_COST + 18) {
+                this.jump(me.id);
+                ai.dodgeCd = me.isBoss ? 1.35 : 1.05;
+              }
+              break;
             }
-            break;
+          }
+        }
+      }
+
+      // Edge protection: hop upward near platform edge (never walk sideways)
+      const px = me.parts.torso.position.x;
+      const py = me.parts.torso.position.y;
+      const plat = this._findPlatformNear(px, py + 84 * me.scale) || ai.homePlatform;
+      if (plat && Math.abs(px - plat.x) > plat.w * 0.31 && me.jumpCd <= 0 && me.stamina >= JUMP_COST + 10) {
+        this.jump(me.id);
+      }
+
+      const crouch = ai.crouchTimer > 0 && me.bossKey !== 'bulwark';
+
+      // Fallback to light default arrow when stamina is below 45 for non-boss minions
+      if (!me.isBoss && me.stamina < 45 && me.arrowType !== 'default') {
+        me.arrowType = 'default';
+      }
+
+      const restFloor = me.isBoss ? 18 : me.arrowType === 'default' ? 24 : 45;
+      if (me.stunTimer > 0.05 || me.exhaustedLock > 0 || me.nockCooldown > 0 || (ai.phase === 'think' && me.stamina < restFloor)) {
+        if (ai.phase === 'draw' && (me.exhaustedLock > 0 || me.stunTimer > 0.1)) {
+          ai.phase = 'think';
+          ai.timer = 0.55;
+          ai.sniperLockTimer = 0;
+          ai.sniperLockStarted = false;
+          ai.chargeGlow = 0;
+        }
+        this.setInput(me.id, { crouch, aim: false, ang: ai.aimAngle, pwr: 0 });
+        continue;
+      }
+
+      const getReloadTime = () => {
+        if (me.isBoss && me.bossSpec) {
+          return me.bossSpec.reloadMin + Math.random() * Math.max(0.05, me.bossSpec.reloadMax - me.bossSpec.reloadMin);
+        }
+        return Math.max(0.42, 0.88 - this.wave * 0.022) + Math.random() * 0.5;
+      };
+
+      if (ai.phase === 'think') {
+        ai.chargeGlow = 0;
+        ai.sniperLockTimer = 0;
+        ai.sniperLockStarted = false;
+        ai.timer -= dt;
+        this.setInput(me.id, { crouch, aim: false, ang: ai.aimAngle, pwr: 0 });
+        if (ai.timer <= 0) {
+          let target = null;
+          if (!me.isBoss && me.hp < me.stats.maxHp * 0.55) {
+            const healAp = this.apples.find((a) => a.type !== 'bomb' && a.y > 0 && a.y < 520);
+            if (healAp && Math.random() < 0.35) {
+              target = { x: healAp.x, y: healAp.y };
+            }
+          }
+          if (!target) {
+            const aimHead = Math.random() < (me.bossKey === 'sniper' ? 0.55 : me.isBoss ? 0.42 : 0.30);
+            target = {
+              x: foe.parts.torso.position.x,
+              y: aimHead ? foe.parts.head.position.y : foe.parts.torso.position.y - 6,
+            };
+          }
+
+          const s = this._shoulderPos(me);
+          const dx = target.x - s.x;
+          const dy = target.y - s.y;
+          const dist = Math.abs(dx);
+          const power = me.bossKey === 'siege'
+            ? 0.96
+            : me.bossKey === 'sniper'
+              ? 0.92
+              : clamp(0.65 + (dist - 480) / 1600 + (Math.random() - 0.5) * 0.14, 0.65, 0.95);
+          const spdBossMult = me.bossKey === 'sniper' ? 1.32 : 1.0;
+          const spd = arrowSpeedFromPower(power, me.arrowType, false) * spdBossMult * (me.equipment.longbow ? 1.08 : 1);
+          const flightTicks = dist / Math.max(6, spd * 0.88);
+          const gDrop = 0.5 * GRAVITY_Y * GRAVITY_SCALE * DT_MS * DT_MS * flightTicks * flightTicks;
+          const spread = me.aimErrorRad ?? (clamp(13.0 - 0.5 * (this.wave - 1), 3.5, 13.0) * Math.PI) / 180;
+
+          ai.aimAngle = Math.atan2(dy - gDrop * (me.bossKey === 'siege' ? 0.65 : 0.82), dx) + (Math.random() - 0.5) * spread * 2;
+          ai.targetPower = power;
+          ai.phase = 'draw';
+        }
+      } else if (ai.phase === 'lock') {
+        // Boss #3 High-Tower Sniper 0.70s crimson laser lock telegraph before firing!
+        ai.sniperLockTimer = Math.max(0, ai.sniperLockTimer - dt);
+        const lockTotal = me.bossSpec?.lockDuration || 0.70;
+        const freezeTime = me.bossSpec?.lockFreezeTime || 0.48;
+        if (ai.sniperLockTimer > freezeTime) {
+          // Track player gently in the first ~0.22s, then freeze angle so player can crouch/jump dodge
+          const s = this._shoulderPos(me);
+          const dx = foe.parts.torso.position.x - s.x;
+          const dy = foe.parts.head.position.y - s.y;
+          ai.sniperLockedAngle = Math.atan2(dy - 14, dx);
+        }
+        ai.aimAngle = ai.sniperLockedAngle;
+        this.setInput(me.id, { crouch: false, aim: true, ang: ai.aimAngle, pwr: ai.targetPower });
+        if (ai.sniperLockTimer <= 0) {
+          this.shoot(me.id, ai.sniperLockedAngle, false);
+          ai.phase = 'think';
+          ai.timer = getReloadTime();
+          ai.sniperLockStarted = false;
+        }
+        void lockTotal;
+      } else {
+        // Normal draw phase
+        this.setInput(me.id, { crouch, aim: true, ang: ai.aimAngle, pwr: ai.targetPower });
+        if (me.bossKey === 'siege') {
+          ai.chargeGlow = clamp((me.draw - 0.58) / 0.38, 0, 1);
+        }
+        const arrowDef = getArrowDef(me.arrowType);
+        const estCost = (arrowDef.shotCost ?? 5.5) * (1 + 0.35 * Math.min(RAPID_MAX_STACK, me.rapidStack));
+
+        if (me.draw >= ai.targetPower - 0.01 || (!me.isBoss && me.draw >= MIN_DRAW && me.stamina < estCost * 0.55)) {
+          if (me.bossKey === 'sniper' && !ai.sniperLockStarted) {
+            ai.sniperLockStarted = true;
+            ai.sniperLockTimer = me.bossSpec?.lockDuration || 0.70;
+            ai.sniperLockedAngle = ai.aimAngle;
+            ai.phase = 'lock';
+            const s = this._shoulderPos(me);
+            this.events.push({
+              e: 'sniper_lock',
+              p: me.id,
+              x: Math.round(s.x),
+              y: Math.round(s.y),
+            });
+          } else {
+            this.shoot(me.id, me.aimAngle, false);
+            ai.phase = 'think';
+            ai.timer = getReloadTime();
+            ai.chargeGlow = 0;
           }
         }
       }
     }
+  }
 
-    // Edge protection: if knocked toward stone edge, hop upward with built-in center-ward rescue pull.
-    const px = me.parts.torso.position.x;
-    const py = me.parts.torso.position.y;
-    const plat = this._findPlatformNear(px, py + 84 * me.scale) || ai.homePlatform;
-    if (plat && Math.abs(px - plat.x) > plat.w * 0.31 && me.jumpCd <= 0 && me.stamina >= JUMP_COST + 10) {
-      this.jump(1);
+  cleanupWorld(dt) {
+    // 1. Cap stuck arrows strictly at MAX_STUCK_ARROWS (25)
+    while (this.stuckArrows.length > MAX_STUCK_ARROWS) {
+      this.stuckArrows.shift();
     }
 
-    const crouch = ai.crouchTimer > 0;
+    // 2. Fade & purge dead enemy ragdolls after 2.5s (bodies + joints + shield + stuck arrows + balloons)
+    for (let i = this.archers.length - 1; i >= 0; i--) {
+      const a = this.archers[i];
+      if (a.id === 0 || a.alive || this.mode !== 'solo') continue;
 
-    // Fallback to light default arrow when stamina is below 45 so AI avoids exhausting itself on heavy arrows.
-    if (me.stamina < 45 && me.arrowType !== 'default') {
-      me.arrowType = 'default';
-    }
-
-    const restFloor = me.arrowType === 'default' ? 24 : 45;
-    if (me.exhaustedLock > 0 || me.nockCooldown > 0 || (ai.phase === 'think' && me.stamina < restFloor)) {
-      if (ai.phase === 'draw' && me.exhaustedLock > 0) {
-        ai.phase = 'think';
-        ai.timer = 0.65;
+      a.deathTimer = (a.deathTimer || 0) + dt;
+      if (a.deathTimer >= DEAD_CORPSE_FADE_START) {
+        const t = (a.deathTimer - DEAD_CORPSE_FADE_START) / (DEAD_CORPSE_LIFETIME - DEAD_CORPSE_FADE_START);
+        a.fadeAlpha = clamp(1 - t, 0, 1);
       }
-      this.setInput(1, { crouch, aim: false, ang: ai.aimAngle, pwr: 0 });
-      return;
-    }
 
-    if (ai.phase === 'think') {
-      ai.timer -= dt;
-      this.setInput(1, { crouch, aim: false, ang: ai.aimAngle, pwr: 0 });
-      if (ai.timer <= 0) {
-        let target = null;
-        if (me.hp < me.stats.maxHp * 0.55) {
-          const healAp = this.apples.find((a) => a.type !== 'bomb' && a.y > 0 && a.y < 520);
-          if (healAp && Math.random() < 0.42) {
-            target = { x: healAp.x, y: healAp.y };
+      if (a.deathTimer >= DEAD_CORPSE_LIFETIME) {
+        a.removed = true;
+        if (a.shieldBody) {
+          this.shieldByBodyId.delete(a.shieldBody.id);
+          this.M.Composite.remove(this.engine.world, a.shieldBody);
+          a.shieldBody = null;
+        }
+        if (Array.isArray(a.constraints)) {
+          for (const c of a.constraints) {
+            this.M.Composite.remove(this.engine.world, c);
           }
+          a.constraints = [];
         }
-        if (!target) {
-          const aimHead = Math.random() < (me.isBoss ? 0.42 : 0.32);
-          target = {
-            x: foe.parts.torso.position.x,
-            y: aimHead ? foe.parts.head.position.y : foe.parts.torso.position.y - 6,
-          };
+        for (const b of a.bodyList) {
+          this.partByBodyId.delete(b.id);
+          this.M.Composite.remove(this.engine.world, b);
         }
-
-        const s = this._shoulderPos(me);
-        const dx = target.x - s.x;
-        const dy = target.y - s.y;
-        const dist = Math.abs(dx);
-        const power = clamp(0.65 + (dist - 480) / 1600 + (Math.random() - 0.5) * 0.14, 0.65, 0.95);
-        const spd = arrowSpeedFromPower(power, me.arrowType, false) * (me.equipment.longbow ? 1.08 : 1);
-        const flightTicks = dist / Math.max(6, spd * 0.88);
-        const gDrop = 0.5 * GRAVITY_Y * GRAVITY_SCALE * DT_MS * DT_MS * flightTicks * flightTicks;
-        const accuracySpread = me.isBoss ? 0.08 : clamp(0.13 - this.wave * 0.005, 0.06, 0.13);
-
-        ai.aimAngle = Math.atan2(dy - gDrop * 0.82, dx) + (Math.random() - 0.5) * accuracySpread;
-        ai.targetPower = power;
-        ai.phase = 'draw';
+        this.stuckArrows = this.stuckArrows.filter((s) => s.targetArcherId !== a.id);
+        this.balloons = this.balloons.filter((bl) => bl.archerId !== a.id);
+        this.archerById.delete(a.id);
+        this.inputsById.delete(a.id);
+        this.aiById.delete(a.id);
+        this.archers.splice(i, 1);
       }
-    } else {
-      // Feed targetDraw; real me.draw ramps strictly via me.stats.pullRate.
-      this.setInput(1, { crouch, aim: true, ang: ai.aimAngle, pwr: ai.targetPower });
-      const arrowDef = getArrowDef(me.arrowType);
-      const estCost = (arrowDef.shotCost ?? 5.5) * (1 + 0.35 * Math.min(RAPID_MAX_STACK, me.rapidStack));
+    }
 
-      if (me.draw >= ai.targetPower - 0.01 || (me.draw >= MIN_DRAW && me.stamina < estCost * 0.55)) {
-        this.shoot(1, me.aimAngle, false);
-        ai.phase = 'think';
-        ai.timer = me.isBoss
-          ? 0.52 + Math.random() * 0.45
-          : Math.max(0.4, 0.82 - this.wave * 0.025) + Math.random() * 0.55;
+    // 3. Progressive wave spawning from enemyQueue onto open perches
+    if (this.mode === 'solo' && this.winner === -1 && this.enemyQueue.length > 0) {
+      const waveCfg = getWaveConfig(this.wave, this.bossesKilled);
+      const aliveEnemies = this.archers.filter((a) => a.id !== 0 && a.alive).length;
+      if (aliveEnemies < waveCfg.maxConcurrent) {
+        this.spawnTimer -= dt;
+        if (this.spawnTimer <= 0) {
+          this.spawnTimer = ENEMY_RESPAWN_DELAY;
+          this._spawnNextSoloEnemy();
+        }
       }
     }
   }
@@ -2526,8 +3539,10 @@ export class PhysicsWorld {
 
     if (useAI) this._updateAI(dt);
 
-    for (let i = 0; i < 2; i++) {
-      this._updateArcherState(this.archers[i], this.inputs[i], dt);
+    for (const a of this.archers) {
+      if (a.removed) continue;
+      const inp = this.inputsById.get(a.id) || { crouch: false, aim: false, ang: a.aimAngle, pwr: 0 };
+      this._updateArcherState(a, inp, dt);
     }
 
     for (const arrow of this.flyingArrows) {
@@ -2547,7 +3562,9 @@ export class PhysicsWorld {
     this.M.Engine.update(this.engine, simMs);
     this._updateSpecialFlyingArrows(dt);
     this._updateStuckArrows(dt);
+    this._updateMiniCrackers(dt);
     this._updatePickups(dt);
+    this.cleanupWorld(dt);
 
     // Cleanup flying arrows outside invisible outer screen edges / abyss / timeout
     for (let i = this.flyingArrows.length - 1; i >= 0; i--) {
@@ -2577,11 +3594,15 @@ export class PhysicsWorld {
       }
     }
 
-    // Ring-out / abyss check
+    // Ring-out / abyss check (Solo P1 revive rescue check inside _applyDamage)
     if (this.winner === -1) {
       for (const a of this.archers) {
-        if (a.alive && a.parts.torso.position.y > ABYSS_Y) {
-          this._applyDamage(a, 999, a.parts.torso.position.x, WORLD_H - 20, 'cliff');
+        if (a.alive && !a.removed && a.parts.torso.position.y > ABYSS_Y) {
+          if (a.id === 0 && this.mode === 'solo' && (a.extraLives || 0) > 0) {
+            this._triggerRevive(a);
+          } else {
+            this._applyDamage(a, 999, a.parts.torso.position.x, WORLD_H - 20, 'cliff');
+          }
         }
       }
     }
@@ -2595,6 +3616,41 @@ export class PhysicsWorld {
   }
 
   getSnapshot(events = []) {
+    const lasers = [];
+    let bossSummary = null;
+
+    if (this.mode === 'solo') {
+      for (const a of this.archers) {
+        if (a.removed) continue;
+        if (a.isBoss && a.alive) {
+          bossSummary = {
+            k: a.bossKey,
+            n: a.bossSpec?.zhName || 'BOSS',
+            hp: r1(a.hp),
+            mh: r1(a.stats.maxHp),
+            sh: Math.round(a.shieldHp || 0),
+            ms: Math.round(a.shieldMaxHp || 0),
+            ac: a.bossSpec?.accent || '#f59e0b',
+          };
+        }
+        const ai = this.aiById.get(a.id);
+        if (ai && ai.phase === 'lock' && ai.sniperLockTimer > 0 && a.alive) {
+          const s = this._shoulderPos(a);
+          const ang = ai.sniperLockedAngle;
+          const lockTotal = a.bossSpec?.lockDuration || 0.70;
+          lasers.push([
+            Math.round(s.x),
+            Math.round(s.y),
+            Math.round(s.x + Math.cos(ang) * 1450),
+            Math.round(s.y + Math.sin(ang) * 1450),
+            r2(clamp(1 - ai.sniperLockTimer / lockTotal, 0, 1)),
+          ]);
+        }
+      }
+    }
+
+    const aliveEnemies = this.archers.filter((a) => a.id !== 0 && a.alive).length;
+
     return {
       t: 'st',
       k: this.tick,
@@ -2604,49 +3660,82 @@ export class PhysicsWorld {
       rd: this.round,
       wv: this.wave,
       kl: this.kills,
+      bk: this.bossesKilled,
       bs: this.bossActive ? 1 : 0,
+      bi: bossSummary,
+      qe: this.enemyQueue ? this.enemyQueue.length : 0,
+      rm: aliveEnemies + (this.enemyQueue ? this.enemyQueue.length : 0),
+      tm: this.waveTotalEnemies || 1,
+      ul: this.unlockedSlots,
       sc: [this.scores[0], this.scores[1]],
       w: this.winner,
       mw: this.matchWinner,
       wr: this.winReason,
       sl: r2(this.slowMoFactor),
-      p: this.archers.map((a) => ({
-        hp: r1(a.hp),
-        mh: r1(a.stats.maxHp),
-        st: r1(a.stamina),
-        ms: r1(a.stats.maxStamina),
-        al: a.alive ? 1 : 0,
-        f: a.facing,
-        am: a.aiming ? 1 : 0,
-        ag: r2(a.aimAngle),
-        pw: r2(a.draw),
-        rs: a.rapidStack,
-        nc: a.nockCooldown > 0 ? 1 : 0,
-        at: a.arrowType,
-        hl: a.helmet,
-        gd: Math.floor(a.gold || 0),
-        eq: [
-          a.helmet,
-          a.equipment.chestplate ? 1 : 0,
-          Math.round(a.chestplateHp || 0),
-          a.equipment.boots ? 1 : 0,
-          a.equipment.bracers ? 1 : 0,
-          a.equipment.longbow ? 1 : 0,
-        ],
-        sc: r2(a.scale),
-        bo: a.isBoss ? 1 : 0,
-        bn: a.burnTimer > 0 ? 1 : 0,
-        ps: a.poisonTimer > 0 ? 1 : 0,
-        el: a.electroTimer > 0 ? 1 : 0,
-        ex: a.exhaustedLock > 0 ? 1 : 0,
-        cr: a.crouching ? 1 : 0,
-        tr: r2(a.tremor),
-        b: PART_NAMES.map((n) => [
-          r1(a.parts[n].position.x),
-          r1(a.parts[n].position.y),
-          r2(a.parts[n].angle),
-        ]),
-      })),
+      xp: this.extraPlatforms || [],
+      ls: lasers,
+      ck: this.miniCrackers.map((ck) => [ck.id, r1(ck.x), r1(ck.y), r2(clamp(ck.fuse / ck.fuseMax, 0, 1))]),
+      p: this.archers.map((a) => {
+        const ai = this.aiById?.get(a.id);
+        return {
+          id: a.id,
+          hp: r1(a.hp),
+          mh: r1(a.stats.maxHp),
+          st: r1(a.stamina),
+          ms: r1(a.stats.maxStamina),
+          al: a.alive ? 1 : 0,
+          f: a.facing,
+          am: a.aiming ? 1 : 0,
+          ag: r2(a.aimAngle),
+          pw: r2(a.draw),
+          rs: a.rapidStack,
+          nc: a.nockCooldown > 0 ? 1 : 0,
+          at: a.arrowType,
+          hl: a.helmet,
+          gd: Math.floor(a.gold || 0),
+          lv: a.id === 0 ? (a.extraLives || 0) : 0,
+          iv: (a.invulnTimer || 0) > 0 ? 1 : 0,
+          fa: r2(a.fadeAlpha ?? 1),
+          cg: ai ? r2(ai.chargeGlow || 0) : 0,
+          bk: a.bossKey || '',
+          sb: a.shieldBody && a.shieldHp > 0
+            ? [
+                r1(a.shieldBody.position.x),
+                r1(a.shieldBody.position.y),
+                r2(a.shieldBody.angle),
+                r1(a.shieldW || 14),
+                r1(a.shieldH || 66),
+                r2(clamp(a.shieldHp / Math.max(1, a.shieldMaxHp), 0, 1)),
+              ]
+            : null,
+          eq: [
+            a.helmet,
+            a.equipment.chestplate ? 1 : 0,
+            Math.round(a.chestplateHp || 0),
+            a.equipment.boots ? 1 : 0,
+            a.equipment.bracers ? 1 : 0,
+            a.equipment.longbow ? 1 : 0,
+            a.equipment.buckler ? 1 : 0,
+            Math.round(a.bucklerHp || 0),
+            a.equipment.greaves ? 1 : 0,
+            a.equipment.cloak ? 1 : 0,
+            a.equipment.visor ? 1 : 0,
+          ],
+          sc: r2(a.scale),
+          bo: a.isBoss ? 1 : 0,
+          bn: a.burnTimer > 0 ? 1 : 0,
+          ps: a.poisonTimer > 0 ? 1 : 0,
+          el: a.electroTimer > 0 ? 1 : 0,
+          ex: a.exhaustedLock > 0 ? 1 : 0,
+          cr: a.crouching ? 1 : 0,
+          tr: r2(a.tremor),
+          b: PART_NAMES.map((n) => [
+            r1(a.parts[n].position.x),
+            r1(a.parts[n].position.y),
+            r2(a.parts[n].angle),
+          ]),
+        };
+      }),
       ar: this.flyingArrows.map((arrow) => [
         arrow.id,
         r1(arrow.body.position.x),
