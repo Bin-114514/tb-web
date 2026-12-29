@@ -155,8 +155,10 @@ function clamp(v, lo, hi) {
 }
 
 function wrapAngle(a) {
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
+  if (!Number.isFinite(a)) return 0;
+  a %= Math.PI * 2;
+  if (a > Math.PI) a -= Math.PI * 2;
+  if (a < -Math.PI) a += Math.PI * 2;
   return a;
 }
 
@@ -1100,7 +1102,7 @@ export class PhysicsWorld {
     const next = {
       crouch: Boolean(input.crouch),
       aim: Boolean(input.aim),
-      ang: Number.isFinite(input.ang) ? input.ang : prev.ang,
+      ang: wrapAngle(Number.isFinite(input.ang) ? input.ang : prev.ang),
       pwr: clamp(Number(input.pwr) || 0, 0, 1),
     };
     this.inputsById.set(pid, next);
@@ -1215,7 +1217,7 @@ export class PhysicsWorld {
     a.sinceLastShot = 0;
     a.rapidDecayTimer = 0;
 
-    const ang = Number.isFinite(angle) ? angle : a.aimAngle;
+    const ang = wrapAngle(Number.isFinite(angle) ? angle : a.aimAngle);
     const speedMultBoss = a.bossKey === 'sniper' ? 1.32 : 1.0;
     const speed =
       arrowSpeedFromPower(actualDraw, arrowType, isWeak) *

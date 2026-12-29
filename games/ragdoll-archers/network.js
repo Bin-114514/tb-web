@@ -32,6 +32,8 @@ export class NetworkManager {
     this.isHost = false;
     this.connected = false;
     this._sessionId = 0;
+    this._cancelPending = null;
+    this._clearConnTimer = null;
     this.onMessage = null;
     this.onConnected = null;
     this.onDisconnect = null;
@@ -51,10 +53,21 @@ export class NetworkManager {
 
     return new Promise((resolve, reject) => {
       let attempts = 0;
+      const timer = setTimeout(() => {
+        finish(new Error('创建房间超时，请重试'));
+        this.destroy();
+      }, JOIN_TIMEOUT_MS);
+      const finish = (err, code) => {
+        clearTimeout(timer);
+        this._cancelPending = null;
+        if (err) reject(err);
+        else resolve(code);
+      };
+      this._cancelPending = () => finish(new DOMException('已取消创建房间', 'AbortError'));
 
       const tryCreate = () => {
         if (sessionId !== this._sessionId) {
-          reject(new Error('已取消创建房间'));
+          finish(new DOMException('已取消创建房间', 'AbortError'));
           return;
         }
         attempts += 1;
@@ -74,8 +87,8 @@ export class NetworkManager {
             return;
           }
           settled = true;
+          finish(err || new Error('创建房间失败'));
           this.destroy();
-          reject(err || new Error('创建房间失败'));
         };
 
         peer.on('open', () => {
@@ -83,15 +96,15 @@ export class NetworkManager {
           settled = true;
           this.roomCode = code;
           if (onStatus) onStatus('等待对手加入...');
-          resolve(code);
+          finish(null, code);
         });
 
         peer.on('connection', (conn) => {
-          if (sessionId !== this._sessionId) {
+          if (sessionId !== this._sessionId || this.peer !== peer) {
             try { conn.close(); } catch {}
             return;
           }
-          if (this.conn && this.conn.open) {
+          if (this.conn) {
             try { conn.close(); } catch {}
             return;
           }
@@ -101,7 +114,12 @@ export class NetworkManager {
         peer.on('error', onError);
       };
 
-      tryCreate();
+      try {
+        tryCreate();
+      } catch (err) {
+        finish(err);
+        this.destroy();
+      }
     });
   }
 
@@ -125,14 +143,22 @@ export class NetworkManager {
       const timer = setTimeout(() => {
         if (settled || sessionId !== this._sessionId) return;
         settled = true;
+        this._cancelPending = null;
         this.destroy();
         reject(new Error('连接超时，请确认房主已开房且房间码正确'));
       }, JOIN_TIMEOUT_MS);
+
+      this._cancelPending = () => {
+        settled = true;
+        clearTimeout(timer);
+        reject(new DOMException('已取消加入房间', 'AbortError'));
+      };
 
       const finishErr = (err) => {
         if (settled || sessionId !== this._sessionId) return;
         settled = true;
         clearTimeout(timer);
+        this._cancelPending = null;
         this.destroy();
         const msg = err?.type === 'peer-unavailable'
           ? '未找到该房间，请核对 4 位房间码'
@@ -152,11 +178,13 @@ export class NetworkManager {
           if (settled || sessionId !== this._sessionId) return;
           settled = true;
           clearTimeout(timer);
+          this._cancelPending = null;
           this._bindConn(conn, sessionId, true);
           resolve(code);
         });
 
         conn.on('error', finishErr);
+        conn.on('close', () => finishErr(new Error('连接已关闭')));
       });
 
       peer.on('error', finishErr);
@@ -164,39 +192,53 @@ export class NetworkManager {
   }
 
   _bindConn(conn, sessionId, alreadyOpen = false) {
+    if (this._clearConnTimer) this._clearConnTimer();
     this.conn = conn;
+    this.connected = false;
     let disconnectFired = false;
+    let timer = null;
+    const clearTimer = () => {
+      clearTimeout(timer);
+      if (this._clearConnTimer === clearTimer) this._clearConnTimer = null;
+    };
+    this._clearConnTimer = clearTimer;
 
     const markOpen = () => {
-      if (sessionId !== this._sessionId || this.conn !== conn) return;
+      if (sessionId !== this._sessionId || this.conn !== conn || this.connected) return;
+      clearTimer();
       this.connected = true;
       if (this.onConnected) this.onConnected();
     };
 
     const handleDisconnect = () => {
-      if (disconnectFired || sessionId !== this._sessionId) return;
+      if (disconnectFired || sessionId !== this._sessionId || this.conn !== conn) return;
       disconnectFired = true;
+      clearTimer();
       const wasConnected = this.connected;
       this.connected = false;
-      if (this.conn === conn) this.conn = null;
+      this.conn = null;
       if (wasConnected && this.onDisconnect) this.onDisconnect();
     };
 
+    // Install all listeners before onConnected can synchronously send a message.
+    conn.on('data', (data) => {
+      if (sessionId !== this._sessionId || this.conn !== conn || !this.connected) return;
+      if (this.onMessage) this.onMessage(data);
+    });
+    conn.on('close', handleDisconnect);
+    conn.on('error', () => {
+      handleDisconnect();
+      try { conn.close(); } catch {}
+    });
     if (alreadyOpen) {
       markOpen();
     } else {
       conn.on('open', markOpen);
+      timer = setTimeout(() => {
+        handleDisconnect();
+        try { conn.close(); } catch {}
+      }, JOIN_TIMEOUT_MS);
     }
-
-    conn.on('data', (data) => {
-      if (sessionId !== this._sessionId || !this.connected) return;
-      if (this.onMessage) this.onMessage(data);
-    });
-
-    conn.on('close', handleDisconnect);
-    conn.on('error', () => {
-      // Handled via close or join timeout.
-    });
   }
 
   sendInput({ crouch = false, aim = false, ang = 0, pwr = 0, slot = 0 } = {}) {
@@ -234,6 +276,10 @@ export class NetworkManager {
 
   destroy() {
     this._sessionId += 1;
+    const cancelPending = this._cancelPending;
+    this._cancelPending = null;
+    if (cancelPending) cancelPending();
+    if (this._clearConnTimer) this._clearConnTimer();
     this.connected = false;
     this.roomCode = '';
     if (this.conn) {

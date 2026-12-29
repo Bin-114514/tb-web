@@ -578,6 +578,9 @@ function applyOutcomeClass(el, outcome) {
 
 function showPvpMatchResult({ winnerSide, p1Score = 0, p2Score = 0, reason = '', opponentLeft = false }) {
   victoryShown = true;
+  cancelLocalDrag(false);
+  resetCrouch();
+  if (opponentLeft) net.destroy();
   clearRoundTimer();
   hideRoundBanner();
   if (ui.shopModal) ui.shopModal.classList.add('hidden');
@@ -628,9 +631,11 @@ function lerp(a, b, t) {
 }
 
 function lerpAngle(a, b, t) {
-  let d = b - a;
-  while (d > Math.PI) d -= Math.PI * 2;
-  while (d < -Math.PI) d += Math.PI * 2;
+  a = Number.isFinite(a) ? a % (Math.PI * 2) : 0;
+  b = Number.isFinite(b) ? b % (Math.PI * 2) : a;
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
   return a + d * t;
 }
 
@@ -1854,7 +1859,7 @@ function startHostMatch() {
   activeSlot = 0;
   lastDockArrowId = null;
   p2Loadout = pendingClientHello ? normalizeLoadout(pendingClientHello.loadout) : [...DEFAULT_LOADOUT];
-  p2RandomMode = pendingClientHello ? Boolean(pendingClientHello.randomMode) : randomMode;
+  p2RandomMode = pendingClientHello ? Boolean(pendingClientHello.randomMode) : false;
   pendingClientHello = null;
   rematchVotes = [false, false];
   renderer.clearEffects();
@@ -1865,8 +1870,9 @@ function startHostMatch() {
     mode: 'pvp',
     arenaIndex: 0,
     loadouts: [[...loadoutSlots], [...p2Loadout]],
-    randomMode: Boolean(randomMode || p2RandomMode),
+    randomMode,
   });
+  world.setLoadout(1, p2Loadout, p2RandomMode);
   world.setEquipment(0, econ.equip[0]);
   world.setEquipment(1, econ.equip[1]);
   world.syncGold(econ.gold);
@@ -1903,6 +1909,7 @@ function resetMatchHost() {
 
   if (mode === 'solo') {
     phase = 'combat';
+    setTouchControlsVisible(true);
     econ = createEconomyState('solo');
     soloProg = createSoloProgression(soloPreset);
     soloLoadout = buildSoloLoadout(loadoutSlots);
@@ -1927,10 +1934,11 @@ function resetMatchHost() {
       mode: 'pvp',
       arenaIndex: 0,
       loadouts: [[...loadoutSlots], [...p2Loadout]],
-      randomMode: Boolean(randomMode || p2RandomMode),
+      randomMode,
       equipment: [econ.equip[0], econ.equip[1]],
       gold: econ.gold,
     });
+    world.setLoadout(1, p2Loadout, p2RandomMode);
     openShopHost(false);
   }
   world.selectArrowSlot(0, activeSlot);
@@ -2075,6 +2083,7 @@ net.onDisconnect = () => {
       });
       sfx.playMatchWin();
     } else {
+      net.destroy();
       if (ui.btnRematch) ui.btnRematch.disabled = true;
       if (ui.rematchStatus) ui.rematchStatus.textContent = '对手已离开房间';
     }
@@ -2097,6 +2106,7 @@ net.onMessage = (msg) => {
       });
       sfx.playMatchWin();
     } else {
+      net.destroy();
       if (ui.btnRematch) ui.btnRematch.disabled = true;
       if (ui.rematchStatus) ui.rematchStatus.textContent = '对手已离开房间';
     }
@@ -2107,7 +2117,7 @@ net.onMessage = (msg) => {
     if (world && mode === 'host') {
       p2Loadout = normalizeLoadout(msg.loadout);
       p2RandomMode = Boolean(msg.randomMode);
-      world.setLoadout(1, p2Loadout, Boolean(randomMode || p2RandomMode));
+      world.setLoadout(1, p2Loadout, p2RandomMode);
     } else {
       pendingClientHello = { loadout: msg.loadout, randomMode: msg.randomMode };
     }
@@ -2127,7 +2137,7 @@ net.onMessage = (msg) => {
       if (phase !== 'shop') {
         if (msg.kind === 'shoot') {
           if (typeof msg.slot === 'number') world.selectArrowSlot(1, msg.slot);
-          world.shoot(1, Number(msg.ang) || Math.PI);
+          world.shoot(1, Number.isFinite(msg.ang) ? msg.ang : Math.PI);
         } else if (msg.kind === 'jump') {
           world.jump(1);
         }
@@ -2388,7 +2398,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'Escape') {
     if (mode === 'lobby') {
-      if (isModalOpen(ui.roomModal)) ui.roomModal.classList.add('hidden');
+      if (isModalOpen(ui.roomModal)) ui.btnCloseRoom.click();
       return;
     }
     if (!isModalOpen(ui.victoryModal)) {
@@ -2607,8 +2617,9 @@ if (ui.btnOpenOnline) {
 if (ui.btnCloseRoom) {
   ui.btnCloseRoom.addEventListener('click', () => {
     if (ui.roomModal) ui.roomModal.classList.add('hidden');
-    if (mode === 'lobby' && net.peer && !net.connected) {
+    if (mode === 'lobby' && net.peer) {
       net.destroy();
+      if (ui.joinStatus) ui.joinStatus.textContent = '';
       if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
       if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
       if (ui.hostStatus) ui.hostStatus.textContent = '点击“生成房间码”等待好友加入。';
@@ -2628,6 +2639,7 @@ if (ui.btnCreateRoom) {
       if (ui.hostRoomCode) ui.hostRoomCode.textContent = code;
       if (ui.btnCopyCode) ui.btnCopyCode.disabled = false;
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       if (ui.hostStatus) ui.hostStatus.textContent = err?.message || '创建失败，请重试';
     } finally {
       ui.btnCreateRoom.disabled = false;
@@ -2658,6 +2670,7 @@ if (ui.btnJoinRoom) {
       await net.joinRoom(code);
       if (ui.joinStatus) ui.joinStatus.textContent = '连接成功，正在同步...';
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       if (ui.joinStatus) ui.joinStatus.textContent = err?.message || '加入失败';
     } finally {
       ui.btnJoinRoom.disabled = false;
@@ -2776,7 +2789,7 @@ function frame(now) {
     return;
   }
 
-  if ((mode === 'solo' || mode === 'host') && world) {
+  if ((mode === 'solo' || mode === 'host') && world && !victoryShown) {
     if (phase === 'shop') {
       if (mode === 'host' && econ) {
         shopCountdown = Math.max(0, shopCountdown - dt);
@@ -2828,7 +2841,7 @@ function frame(now) {
       }
     }
   } else if (mode === 'client') {
-    if (phase !== 'shop') sendClientInput(false);
+    if (phase !== 'shop' && !victoryShown) sendClientInput(false);
     renderState = buildInterpolatedState(now);
   }
 
@@ -3070,17 +3083,26 @@ window.__runSelfCheck = () => {
   const standHead = crouchWorld.archers[0].parts.head.position;
   const standX = standHead.x;
   const standY = standHead.y;
-  for (let i = 0; i < 45; i++) {
+  // Ragdoll joints oscillate while settling. Sample a window after one second,
+  // rather than asserting on one transient frame of the crouch animation.
+  let crouchYSum = 0;
+  let crouchMaxDrift = 0;
+  for (let i = 0; i < 90; i++) {
     crouchWorld.setInput(0, { crouch: true, aim: false, ang: 0, pwr: 0 });
     crouchWorld.step(false);
     crouchWorld.drainEvents();
+    if (i >= 60) {
+      const head = crouchWorld.archers[0].parts.head.position;
+      crouchYSum += head.y;
+      crouchMaxDrift = Math.max(crouchMaxDrift, Math.abs(head.x - standX));
+    }
   }
-  const crouchHead = crouchWorld.archers[0].parts.head.position;
-  if (!(crouchHead.y > standY + 12)) {
-    throw new Error(`Crouch did not lower head enough (${standY} -> ${crouchHead.y})`);
+  const crouchMeanY = crouchYSum / 30;
+  if (!(crouchMeanY > standY + 12)) {
+    throw new Error(`Crouch did not lower head enough (${standY} -> ${crouchMeanY})`);
   }
-  if (Math.abs(crouchHead.x - standX) > 25) {
-    throw new Error(`Crouch caused unexpected horizontal drift (${standX} -> ${crouchHead.x})`);
+  if (crouchMaxDrift > 25) {
+    throw new Error(`Crouch caused unexpected horizontal drift (${crouchMaxDrift})`);
   }
   crouchWorld.pickupTimer = 0;
   crouchWorld.step(false);
@@ -3241,10 +3263,12 @@ window.__runSelfCheck = () => {
     throw new Error('Buckler did not shatter on axe hit');
   }
   // Visor headshot multiplier check
-  p2EqWorld.archers[0].stamina = 100;
-  p2EqWorld.archers[0].draw = 1.0;
-  p2EqWorld.shoot(0, 0);
-  const lastShot = p2EqWorld.flyingArrows[p2EqWorld.flyingArrows.length - 1];
+  // Isolate this shot from the draw-interruption lock applied by the blast test.
+  const visorWorld = new PhysicsWorld({ mode: 'pvp', randomMode: false });
+  visorWorld.setEquipment(0, { ...createEmptyEquip(), visor: true });
+  visorWorld.archers[0].draw = 1.0;
+  visorWorld.shoot(0, 0);
+  const lastShot = visorWorld.flyingArrows[visorWorld.flyingArrows.length - 1];
   if (!lastShot || Math.abs(lastShot.headshotMult - 2.85) > 0.01) {
     throw new Error(`Visor headshotMult mismatch: ${lastShot?.headshotMult}`);
   }
