@@ -89,6 +89,8 @@ const ui = {
   hud: $('hud'),
   topCenterBar: $('topCenterBar'),
   topRightActions: $('topRightActions'),
+  p1SideLabel: $('p1SideLabel'),
+  p2SideLabel: $('p2SideLabel'),
   p1Dots: $('p1Dots'),
   p2Dots: $('p2Dots'),
   arenaLabel: $('arenaLabel'),
@@ -540,8 +542,85 @@ const drag = {
   playerId: 0,
 };
 
+function getLocalSide() {
+  if (mode === 'solo' || mode === 'host') return 'p1';
+  if (mode === 'client') return 'p2';
+  return net.isHost ? 'p1' : 'p2';
+}
+
 function localPlayerId() {
-  return mode === 'client' ? 1 : 0;
+  return getLocalSide() === 'p2' ? 1 : 0;
+}
+
+function getWinnerSideFromValue(side, idFallback) {
+  if (side === 'p1' || side === 'p2' || side === 'draw') return side;
+  if (idFallback === 0) return 'p1';
+  if (idFallback === 1) return 'p2';
+  if (idFallback === 2) return 'draw';
+  return null;
+}
+
+function resolveOutcome(winnerSide, localSide) {
+  if (winnerSide === 'draw') return 'draw';
+  if (winnerSide === 'p1' || winnerSide === 'p2') {
+    return winnerSide === localSide ? 'win' : 'loss';
+  }
+  return null;
+}
+
+function applyOutcomeClass(el, outcome) {
+  if (!el) return;
+  el.classList.remove('outcome-win', 'outcome-loss', 'outcome-draw');
+  if (outcome === 'win' || outcome === 'loss' || outcome === 'draw') {
+    el.classList.add(`outcome-${outcome}`);
+  }
+}
+
+function showPvpMatchResult({ winnerSide, p1Score = 0, p2Score = 0, reason = '', opponentLeft = false }) {
+  victoryShown = true;
+  clearRoundTimer();
+  hideRoundBanner();
+  if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
+  setTouchControlsVisible(false);
+  rematchVotes = [false, false];
+  paused = false;
+
+  const outcome = resolveOutcome(winnerSide, getLocalSide()) || 'draw';
+  applyOutcomeClass(ui.victoryModal, outcome);
+
+  if (ui.victoryReason) {
+    ui.victoryReason.textContent = reason || 'BO5 对决结束';
+  }
+  if (ui.victoryTitle) {
+    ui.victoryTitle.textContent =
+      outcome === 'draw'
+        ? '平局 / DRAW'
+        : outcome === 'win'
+          ? '你赢了！ / VICTORY'
+          : '你输了 / DEFEAT';
+  }
+  if (ui.victoryScore) {
+    ui.victoryScore.textContent = `最终比分 ${p1Score} : ${p2Score}`;
+  }
+  if (opponentLeft) {
+    if (ui.btnRematch) {
+      ui.btnRematch.textContent = '再来一局 (Rematch)';
+      ui.btnRematch.disabled = true;
+    }
+    if (ui.rematchStatus) {
+      ui.rematchStatus.textContent = '对手已离开房间，请返回大厅';
+    }
+  } else {
+    if (ui.btnRematch) {
+      ui.btnRematch.textContent = '再来一局 (Rematch)';
+      ui.btnRematch.disabled = false;
+    }
+    if (ui.rematchStatus) {
+      ui.rematchStatus.textContent = '';
+    }
+  }
+  if (ui.victoryModal) ui.victoryModal.classList.remove('hidden');
 }
 
 function lerp(a, b, t) {
@@ -571,13 +650,17 @@ function clearRoundTimer() {
 }
 
 function hideRoundBanner() {
-  if (ui.roundBanner) ui.roundBanner.classList.add('hidden');
+  if (ui.roundBanner) {
+    ui.roundBanner.classList.add('hidden');
+    applyOutcomeClass(ui.roundBanner, null);
+  }
 }
 
-function showRoundBanner(title, sub) {
+function showRoundBanner(title, sub, outcome = null) {
   if (!ui.roundBanner) return;
   if (ui.roundBannerTitle) ui.roundBannerTitle.textContent = title;
   if (ui.roundBannerSub) ui.roundBannerSub.textContent = sub;
+  applyOutcomeClass(ui.roundBanner, outcome);
   ui.roundBanner.classList.remove('hidden');
 }
 
@@ -708,6 +791,7 @@ function handleEventsForAudioAndVFX(events) {
   if (!events || events.length === 0) return;
   renderer.applyEvents(events);
   const me = localPlayerId();
+  const hasMatchWin = events.some((ev) => ev.e === 'match_win');
 
   for (const ev of events) {
     const kind = ev.kind || ev.type || ev.at;
@@ -724,6 +808,9 @@ function handleEventsForAudioAndVFX(events) {
         break;
       case 'draw_cancel':
         sfx.playDrawCancel();
+        break;
+      case 'draw_interrupt':
+        if (pid === me) sfx.resetDraw();
         break;
       case 'hit':
         sfx.playHit(Boolean(ev.crit || ev.isCrit || (ev.dmg && ev.dmg >= 25)));
@@ -806,12 +893,33 @@ function handleEventsForAudioAndVFX(events) {
       case 'thunk':
         sfx.playHit(false);
         break;
-      case 'round_win':
-        sfx.playRoundWin();
+      case 'round_win': {
+        if (hasMatchWin) break;
+        const winnerSide = getWinnerSideFromValue(ev.winnerSide, ev.winner);
+        if (mode === 'solo') {
+          if (winnerSide === 'p1') sfx.playRoundWin();
+          else sfx.playDefeat(false);
+        } else {
+          const outcome = resolveOutcome(winnerSide, getLocalSide());
+          if (outcome === 'win') sfx.playRoundWin();
+          else if (outcome === 'loss') sfx.playDefeat(false);
+          else if (outcome === 'draw') sfx.playDraw();
+        }
         break;
-      case 'match_win':
-        sfx.playMatchWin();
+      }
+      case 'match_win': {
+        const winnerSide = getWinnerSideFromValue(ev.winnerSide, ev.winner);
+        if (mode === 'solo') {
+          if (winnerSide === 'p1') sfx.playMatchWin();
+          else sfx.playDefeat(true);
+        } else {
+          const outcome = resolveOutcome(winnerSide, getLocalSide());
+          if (outcome === 'win') sfx.playMatchWin();
+          else if (outcome === 'loss') sfx.playDefeat(true);
+          else if (outcome === 'draw') sfx.playDraw();
+        }
         break;
+      }
       case 'boss_spawn':
         sfx.playExplosion(false);
         break;
@@ -1378,6 +1486,8 @@ function updateHud(state) {
   }
 
   if (isSolo) {
+    if (ui.p1SideLabel) ui.p1SideLabel.classList.add('hidden');
+    if (ui.p2SideLabel) ui.p2SideLabel.classList.add('hidden');
     if (ui.p1Dots) ui.p1Dots.classList.add('hidden');
     if (ui.p2Dots) ui.p2Dots.classList.add('hidden');
     if (ui.soloMeta) {
@@ -1412,13 +1522,26 @@ function updateHud(state) {
       }
     }
   } else {
+    const localSide = getLocalSide();
+    const p1Score = state.p1Score ?? state.sc?.[0] ?? 0;
+    const p2Score = state.p2Score ?? state.sc?.[1] ?? 0;
+    if (ui.p1SideLabel) {
+      ui.p1SideLabel.classList.remove('hidden');
+      ui.p1SideLabel.textContent = localSide === 'p1' ? '你 (P1)' : '对手 (P1)';
+      ui.p1SideLabel.classList.toggle('is-self', localSide === 'p1');
+    }
+    if (ui.p2SideLabel) {
+      ui.p2SideLabel.classList.remove('hidden');
+      ui.p2SideLabel.textContent = localSide === 'p2' ? '你 (P2)' : '对手 (P2)';
+      ui.p2SideLabel.classList.toggle('is-self', localSide === 'p2');
+    }
     if (ui.p1Dots) {
       ui.p1Dots.classList.remove('hidden');
-      renderDots(ui.p1Dots, state.sc?.[0] || 0);
+      renderDots(ui.p1Dots, p1Score);
     }
     if (ui.p2Dots) {
       ui.p2Dots.classList.remove('hidden');
-      renderDots(ui.p2Dots, state.sc?.[1] || 0);
+      renderDots(ui.p2Dots, p2Score);
     }
     if (ui.soloMeta) ui.soloMeta.classList.add('hidden');
     if (ui.soloModeTag) ui.soloModeTag.classList.add('hidden');
@@ -1445,22 +1568,27 @@ function updateHud(state) {
       rematchVotes = [false, false];
 
       if (isSolo) {
+        applyOutcomeClass(ui.victoryModal, 'loss');
         if (ui.victoryReason) ui.victoryReason.textContent = state.wr || '挑战结束';
         if (ui.victoryTitle) ui.victoryTitle.textContent = `到达第 ${state.wv || 1} 波`;
         if (ui.victoryScore) ui.victoryScore.textContent = `累计击杀 ${state.kl || 0} 名弓箭手`;
-        if (ui.btnRematch) ui.btnRematch.textContent = '再来一局';
+        if (ui.btnRematch) {
+          ui.btnRematch.textContent = '再来一局';
+          ui.btnRematch.disabled = false;
+        }
+        if (ui.rematchStatus) ui.rematchStatus.textContent = '';
+        if (ui.victoryModal) ui.victoryModal.classList.remove('hidden');
       } else {
-        const me = localPlayerId();
-        const iWon = mw === me;
-        if (ui.victoryReason) ui.victoryReason.textContent = state.wr || 'BO5 对决结束';
-        if (ui.victoryTitle) ui.victoryTitle.textContent = iWon ? '你赢得比赛!' : (mw === 0 ? 'P1 蓝方获胜!' : 'P2 红方获胜!');
-        if (ui.victoryScore) ui.victoryScore.textContent = `最终比分 ${state.sc?.[0] || 0} : ${state.sc?.[1] || 0}`;
-        if (ui.btnRematch) ui.btnRematch.textContent = '再来一局 (Rematch)';
+        const matchWinnerSide = getWinnerSideFromValue(state.matchWinnerSide, mw);
+        const p1Score = state.p1Score ?? state.sc?.[0] ?? 0;
+        const p2Score = state.p2Score ?? state.sc?.[1] ?? 0;
+        showPvpMatchResult({
+          winnerSide: matchWinnerSide,
+          p1Score,
+          p2Score,
+          reason: state.wr || 'BO5 对决结束',
+        });
       }
-
-      if (ui.rematchStatus) ui.rematchStatus.textContent = '';
-      if (ui.btnRematch) ui.btnRematch.disabled = false;
-      if (ui.victoryModal) ui.victoryModal.classList.remove('hidden');
     } else if (mw === -1) {
       const key = `${mode}:${state.rd}:${state.wv}:${state.w}`;
       if (roundBannerKey !== key) {
@@ -1486,9 +1614,9 @@ function updateHud(state) {
           const incomeNote = econ?.incomeNote?.[0] || '';
           if (isBossNext) {
             const nextBoss = getBossSpecForWave(nextWave);
-            showRoundBanner(`BOSS 来袭：${nextBoss.zhName}!`, `${incomeNote ? incomeNote + ' · ' : ''}第 ${nextWave} 波 ${nextBoss.subtitle}`);
+            showRoundBanner(`BOSS 来袭：${nextBoss.zhName}!`, `${incomeNote ? incomeNote + ' · ' : ''}第 ${nextWave} 波 ${nextBoss.subtitle}`, 'win');
           } else {
-            showRoundBanner(`波次 ${state.wv || 1} 击破!`, incomeNote || `累计击杀 ${state.kl || 0}`);
+            showRoundBanner(`波次 ${state.wv || 1} 击破!`, incomeNote || `累计击杀 ${state.kl || 0}`, 'win');
           }
           clearRoundTimer();
           roundTimer = setTimeout(() => {
@@ -1498,12 +1626,24 @@ function updateHud(state) {
             }
           }, SOLO_WAVE_DELAY_MS);
         } else if (!isSolo) {
-          const winnerLabel = state.w === 0 ? 'P1 蓝方' : 'P2 红方';
+          const roundWinnerSide = getWinnerSideFromValue(state.winnerSide, state.w);
+          const outcome = resolveOutcome(roundWinnerSide, getLocalSide()) || 'draw';
+          const p1Score = state.p1Score ?? state.sc?.[0] ?? 0;
+          const p2Score = state.p2Score ?? state.sc?.[1] ?? 0;
           const myNote = econ?.incomeNote?.[localPlayerId()] || '';
-          showRoundBanner(
-            `${winnerLabel} 拿下第 ${state.rd || 1} 回合!`,
-            myNote || `当前比分 ${state.sc?.[0] || 0} : ${state.sc?.[1] || 0} · 准备进入整备商店...`
-          );
+          const bannerTitle =
+            outcome === 'draw'
+              ? '平局 / DRAW'
+              : outcome === 'win'
+                ? '你赢了！ / VICTORY'
+                : '你输了 / DEFEAT';
+          const bannerSub =
+            outcome === 'draw'
+              ? `第 ${state.rd || 1} 回合双方同归于尽 · 当前比分 ${p1Score} : ${p2Score}`
+              : outcome === 'win'
+                ? `拿下第 ${state.rd || 1} 回合 · ${myNote || `当前比分 ${p1Score} : ${p2Score}`}`
+                : `第 ${state.rd || 1} 回合落败 · ${myNote || `当前比分 ${p1Score} : ${p2Score}`}`;
+          showRoundBanner(bannerTitle, bannerSub, outcome);
           if (mode === 'host') {
             clearRoundTimer();
             roundTimer = setTimeout(() => {
@@ -1577,7 +1717,12 @@ function setPaused(nextPaused) {
 function showMatchUI() {
   if (ui.lobbyOverlay) ui.lobbyOverlay.classList.add('hidden');
   if (ui.roomModal) ui.roomModal.classList.add('hidden');
-  if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+  if (ui.victoryModal) {
+    ui.victoryModal.classList.add('hidden');
+    applyOutcomeClass(ui.victoryModal, null);
+  }
+  if (ui.btnRematch) ui.btnRematch.disabled = false;
+  if (ui.rematchStatus) ui.rematchStatus.textContent = '';
   if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
   hideRoundBanner();
   if (ui.hud) ui.hud.classList.remove('hidden');
@@ -1633,8 +1778,15 @@ function returnToLobby(notice = '') {
   setTouchControlsVisible(false);
   if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
   if (ui.shopModal) ui.shopModal.classList.add('hidden');
-  if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+  if (ui.victoryModal) {
+    ui.victoryModal.classList.add('hidden');
+    applyOutcomeClass(ui.victoryModal, null);
+  }
+  if (ui.btnRematch) ui.btnRematch.disabled = false;
+  if (ui.rematchStatus) ui.rematchStatus.textContent = '';
   if (ui.roomModal) ui.roomModal.classList.add('hidden');
+  if (ui.p1SideLabel) ui.p1SideLabel.classList.add('hidden');
+  if (ui.p2SideLabel) ui.p2SideLabel.classList.add('hidden');
   hideRoundBanner();
   if (ui.lobbyOverlay) ui.lobbyOverlay.classList.remove('hidden');
 
@@ -1738,7 +1890,12 @@ function resetMatchHost() {
   rematchVotes = [false, false];
   cancelLocalDrag(false);
   hideRoundBanner();
-  if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+  if (ui.victoryModal) {
+    ui.victoryModal.classList.add('hidden');
+    applyOutcomeClass(ui.victoryModal, null);
+  }
+  if (ui.btnRematch) ui.btnRematch.disabled = false;
+  if (ui.rematchStatus) ui.rematchStatus.textContent = '';
   if (ui.shopModal) ui.shopModal.classList.add('hidden');
   renderer.clearEffects();
   renderer.clearDecals();
@@ -1906,12 +2063,45 @@ net.onConnected = () => {
 
 net.onDisconnect = () => {
   if (mode === 'host' || mode === 'client') {
-    returnToLobby('对手已断开连接。');
+    if (!victoryShown) {
+      const p1Score = renderState?.p1Score ?? renderState?.sc?.[0] ?? 0;
+      const p2Score = renderState?.p2Score ?? renderState?.sc?.[1] ?? 0;
+      showPvpMatchResult({
+        winnerSide: getLocalSide(),
+        p1Score,
+        p2Score,
+        reason: '对手已掉线',
+        opponentLeft: true,
+      });
+      sfx.playMatchWin();
+    } else {
+      if (ui.btnRematch) ui.btnRematch.disabled = true;
+      if (ui.rematchStatus) ui.rematchStatus.textContent = '对手已离开房间';
+    }
   }
 };
 
 net.onMessage = (msg) => {
   if (!msg || typeof msg !== 'object') return;
+
+  if (msg.t === 'forfeit' && (mode === 'host' || mode === 'client')) {
+    if (!victoryShown) {
+      const p1Score = msg.p1Score ?? renderState?.p1Score ?? renderState?.sc?.[0] ?? 0;
+      const p2Score = msg.p2Score ?? renderState?.p2Score ?? renderState?.sc?.[1] ?? 0;
+      showPvpMatchResult({
+        winnerSide: getLocalSide(),
+        p1Score,
+        p2Score,
+        reason: '对手已投降',
+        opponentLeft: true,
+      });
+      sfx.playMatchWin();
+    } else {
+      if (ui.btnRematch) ui.btnRematch.disabled = true;
+      if (ui.rematchStatus) ui.rematchStatus.textContent = '对手已离开房间';
+    }
+    return;
+  }
 
   if (msg.t === 'hello' && net.isHost) {
     if (world && mode === 'host') {
@@ -2057,7 +2247,12 @@ net.onMessage = (msg) => {
       lastDockArrowId = null;
       renderer.clearEffects();
       renderer.clearDecals();
-      if (ui.victoryModal) ui.victoryModal.classList.add('hidden');
+      if (ui.victoryModal) {
+        ui.victoryModal.classList.add('hidden');
+        applyOutcomeClass(ui.victoryModal, null);
+      }
+      if (ui.btnRematch) ui.btnRematch.disabled = false;
+      if (ui.rematchStatus) ui.rematchStatus.textContent = '';
       if (msg.snap) {
         renderArrowDock(msg.snap.p?.[localPlayerId()]?.at);
         applyClientSnapshot(msg.snap);
@@ -2351,7 +2546,17 @@ if (ui.btnJumpP2) {
 
 if (ui.btnPause) ui.btnPause.addEventListener('click', () => setPaused(!paused));
 if (ui.btnResume) ui.btnResume.addEventListener('click', () => setPaused(false));
-if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', () => returnToLobby());
+if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', () => {
+  if ((mode === 'host' || mode === 'client') && !victoryShown && net.connected) {
+    net.send({
+      t: 'forfeit',
+      loserSide: getLocalSide(),
+      p1Score: renderState?.p1Score ?? renderState?.sc?.[0] ?? 0,
+      p2Score: renderState?.p2Score ?? renderState?.sc?.[1] ?? 0,
+    });
+  }
+  returnToLobby();
+});
 
 if (ui.optSound) {
   ui.optSound.addEventListener('change', () => {
@@ -2413,6 +2618,7 @@ if (ui.btnCloseRoom) {
 
 if (ui.btnCreateRoom) {
   ui.btnCreateRoom.addEventListener('click', async () => {
+    sfx.unlock();
     ui.btnCreateRoom.disabled = true;
     if (ui.hostStatus) ui.hostStatus.textContent = '正在创建房间...';
     try {
@@ -2444,6 +2650,7 @@ if (ui.btnCopyCode) {
 
 if (ui.btnJoinRoom) {
   ui.btnJoinRoom.addEventListener('click', async () => {
+    sfx.unlock();
     const code = ui.joinCodeInput ? ui.joinCodeInput.value.trim() : '';
     ui.btnJoinRoom.disabled = true;
     if (ui.joinStatus) ui.joinStatus.textContent = '正在连接房间...';
@@ -3313,6 +3520,128 @@ window.__runSelfCheck = () => {
   for (let i = 0; i < 160; i++) soloWorld.cleanupWorld(FIXED_DT);
   if (soloWorld._getArcherById(victimId)) {
     throw new Error('Dead enemy corpse was not removed after 2.5s cleanup');
+  }
+
+  // 14. Authoritative win/loss perspective, defeat/draw SFX, and simultaneous draw + rematch reset
+  if (resolveOutcome('p1', 'p1') !== 'win' || resolveOutcome('p1', 'p2') !== 'loss' ||
+      resolveOutcome('p2', 'p2') !== 'win' || resolveOutcome('p2', 'p1') !== 'loss' ||
+      resolveOutcome('draw', 'p1') !== 'draw' || resolveOutcome('draw', 'p2') !== 'draw') {
+    throw new Error('resolveOutcome perspective matrix check failed');
+  }
+  if (typeof sfx.playDefeat !== 'function' || typeof sfx.playDraw !== 'function') {
+    throw new Error('Missing sfx.playDefeat or sfx.playDraw');
+  }
+  sfx.playDefeat(false);
+  sfx.playDefeat(true);
+  sfx.playDraw();
+
+  const pvpDrawWorld = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0, loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT], randomMode: false });
+  pvpDrawWorld.archers[0].hp = 10;
+  pvpDrawWorld.archers[1].hp = 10;
+  const midX = (pvpDrawWorld.archers[0].parts.torso.position.x + pvpDrawWorld.archers[1].parts.torso.position.x) * 0.5;
+  const midY = (pvpDrawWorld.archers[0].parts.torso.position.y + pvpDrawWorld.archers[1].parts.torso.position.y) * 0.5;
+  pvpDrawWorld._triggerExplosion(midX, midY, 800, 50, 0.01, 0);
+  const drawEvs = pvpDrawWorld.drainEvents();
+  const drawSnap = pvpDrawWorld.getSnapshot(drawEvs);
+  if (drawSnap.winnerSide !== 'draw' || drawSnap.p1Score !== 0 || drawSnap.p2Score !== 0) {
+    throw new Error(`Simultaneous explosion draw mismatch: ${JSON.stringify({ winnerSide: drawSnap.winnerSide, p1Score: drawSnap.p1Score, p2Score: drawSnap.p2Score })}`);
+  }
+  pvpDrawWorld.resetMatch({ mode: 'pvp', arenaIndex: 0 });
+  if (pvpDrawWorld.winnerSide !== null || pvpDrawWorld.matchWinnerSide !== null || pvpDrawWorld.scores[0] !== 0 || pvpDrawWorld.scores[1] !== 0) {
+    throw new Error('resetMatch did not clear winnerSide/scores cleanly');
+  }
+
+  // 15. Tiered draw interruption checks
+  const makeDrawPair = (preset = 'standard') => {
+    const w = new PhysicsWorld({
+      mode: preset === 'pvp' ? 'pvp' : 'solo',
+      soloPreset: preset === 'baby' ? 'baby' : 'standard',
+      arenaIndex: 0,
+      loadouts: [DEFAULT_LOADOUT, DEFAULT_LOADOUT],
+      randomMode: false,
+    });
+    const p0 = w.archers[0];
+    const p1 = w.archers[1];
+    p0.hp = 500; p0.maxHp = 500; p0.stats.maxHp = 500;
+    p0.stamina = 100; p0.helmet = 0; p0.equipment = createEmptyEquip(); p0.invulnTimer = 0;
+    p0.aiming = true; p0.draw = 0.6; p0.power = 0.6;
+    p1.hp = 500; p1.maxHp = 500; p1.stats.maxHp = 500;
+    return { w, p0, p1 };
+  };
+  const hitTorso = (w, src, dst, type) => {
+    dst.aiming = true; dst.draw = 0.6; dst.power = 0.6; dst.interruptTimer = 0; dst.invulnTimer = 0;
+    w.drainEvents();
+    w._spawnArrow(src, dst.parts.torso.position.x + 20, dst.parts.torso.position.y, Math.PI, 16, type, false, { draw: 0.7, baseDamage: 14 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], dst.parts.torso);
+    return w.drainEvents();
+  };
+  for (const lightType of ['default', 'shot', 'poison', 'vampire', 'magnet']) {
+    const { w, p0, p1 } = makeDrawPair('pvp');
+    const evs = hitTorso(w, p1, p0, lightType);
+    if (!p0.aiming || p0.draw < 0.5 || evs.some((e) => e.e === 'draw_interrupt')) {
+      throw new Error(`Light arrow ${lightType} should NOT interrupt draw`);
+    }
+  }
+  for (const heavyType of ['electro', 'mace', 'siege_bolt']) {
+    const { w, p0, p1 } = makeDrawPair('pvp');
+    const evs = hitTorso(w, p1, p0, heavyType);
+    if (p0.aiming || p0.draw !== 0 || !evs.some((e) => e.e === 'draw_interrupt')) {
+      throw new Error(`Heavy arrow ${heavyType} DID NOT interrupt draw`);
+    }
+  }
+  {
+    // Unhelmeted headshot interrupts
+    const { w, p0, p1 } = makeDrawPair('pvp');
+    w.drainEvents();
+    w._spawnArrow(p1, p0.parts.head.position.x + 20, p0.parts.head.position.y, Math.PI, 16, 'default', false, { draw: 0.7, baseDamage: 14 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], p0.parts.head);
+    const evs = w.drainEvents();
+    if (p0.aiming || p0.draw !== 0 || !evs.some((e) => e.e === 'draw_interrupt')) {
+      throw new Error('Unhelmeted headshot did not interrupt draw');
+    }
+  }
+  {
+    // Helmet-breaking headshot interrupts
+    const { w, p0, p1 } = makeDrawPair('pvp');
+    p0.helmet = 1; p0.equipment.helmet = true;
+    w.drainEvents();
+    w._spawnArrow(p1, p0.parts.head.position.x + 20, p0.parts.head.position.y, Math.PI, 16, 'default', false, { draw: 0.7, baseDamage: 14 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], p0.parts.head);
+    const evs = w.drainEvents();
+    if (p0.aiming || p0.draw !== 0 || !evs.some((e) => e.e === 'draw_interrupt')) {
+      throw new Error('Helmet-breaking headshot did not interrupt draw');
+    }
+  }
+  {
+    // Explosion interrupts
+    const { w, p0 } = makeDrawPair('pvp');
+    w.drainEvents();
+    w._triggerExplosion(p0.parts.torso.position.x, p0.parts.torso.position.y, 120, 20, 0.01, 0);
+    const evs = w.drainEvents();
+    if (p0.aiming || p0.draw !== 0 || !evs.some((e) => e.e === 'draw_interrupt')) {
+      throw new Error('Explosion did not interrupt draw');
+    }
+  }
+  {
+    // Baby mode P1 immune to ALL interruptions
+    const { w, p0, p1 } = makeDrawPair('baby');
+    for (const heavyType of ['electro', 'mace', 'siege_bolt']) {
+      const evs = hitTorso(w, p1, p0, heavyType);
+      if (!p0.aiming || p0.draw < 0.5 || evs.some((e) => e.e === 'draw_interrupt')) {
+        throw new Error(`Baby mode P1 should be immune to ${heavyType} interruption`);
+      }
+    }
+    w.drainEvents();
+    w._triggerExplosion(p0.parts.torso.position.x, p0.parts.torso.position.y, 120, 20, 0.01, 0);
+    if (!p0.aiming || p0.draw < 0.5) {
+      throw new Error('Baby mode P1 should be immune to explosion interruption');
+    }
+    w.drainEvents();
+    w._spawnArrow(p1, p0.parts.head.position.x + 20, p0.parts.head.position.y, Math.PI, 16, 'default', false, { draw: 0.7, baseDamage: 14 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], p0.parts.head);
+    if (!p0.aiming || p0.draw < 0.5) {
+      throw new Error('Baby mode P1 should be immune to headshot interruption');
+    }
   }
 
   return {

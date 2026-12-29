@@ -283,10 +283,19 @@ export function syncSurvivingEquipFromArcher(econ, pid, archer) {
 }
 
 export function settleRoundEconomy(econ, mode, { winnerId, winReason = '', wasBossWave = false, waveGoldEarned, soloPreset = 'standard', archers = [] } = {}) {
-  if (!econ || (winnerId !== 0 && winnerId !== 1)) return;
+  if (!econ || (winnerId !== 0 && winnerId !== 1 && winnerId !== 2)) return;
   const isHeadshot = winReason === '爆头绝杀';
 
   if (mode === 'pvp') {
+    if (winnerId === 2) {
+      econ.equip[0] = createEmptyEquip();
+      econ.equip[1] = createEmptyEquip();
+      econ.gold[0] += PVP_LOSS_GOLD;
+      econ.gold[1] += PVP_LOSS_GOLD;
+      econ.incomeNote[0] = `平局补贴 +${PVP_LOSS_GOLD}G · 装备已重置`;
+      econ.incomeNote[1] = `平局补贴 +${PVP_LOSS_GOLD}G · 装备已重置`;
+      return;
+    }
     const loserId = winnerId === 0 ? 1 : 0;
     syncSurvivingEquipFromArcher(econ, winnerId, archers[winnerId]);
     econ.equip[loserId] = createEmptyEquip();

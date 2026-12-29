@@ -21,6 +21,7 @@ export const BOSS_ARROWS = {
     speedMult: 1.30,
     stick: true,
     pierceBowBlock: true,
+    interruptsDraw: true,
   },
   cracker: {
     id: 'cracker',

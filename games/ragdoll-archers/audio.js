@@ -447,4 +447,35 @@ export class SoundFX {
     this._tone('triangle', 1318.51, 1318.51, 0.5, 0.1, 0.42);
     this._tone('sine', 1046.5, 1046.5, 0.52, 0.09, 0.42);
   }
+
+  playDefeat(isMatch = true) {
+    if (!this._ready()) return;
+    if (isMatch) {
+      const notes = [392.0, 349.23, 311.13, 261.63];
+      notes.forEach((f, i) => {
+        const isLast = i === notes.length - 1;
+        const endF = isLast ? 233.08 : f;
+        const dur = isLast ? 0.52 : 0.28;
+        const delay = i * 0.115;
+        this._tone('triangle', f, endF, dur, 0.115, delay, 0.014);
+        this._tone('sine', f * 0.5, isLast ? 116.54 : f * 0.5, isLast ? 0.56 : 0.3, 0.05, delay, 0.014);
+      });
+    } else {
+      const notes = [349.23, 311.13, 261.63];
+      notes.forEach((f, i) => {
+        const isLast = i === notes.length - 1;
+        const endF = isLast ? 246.94 : f;
+        const dur = isLast ? 0.36 : 0.22;
+        const delay = i * 0.095;
+        this._tone('triangle', f, endF, dur, 0.105, delay, 0.012);
+        this._tone('sine', f * 0.5, isLast ? 123.47 : f * 0.5, isLast ? 0.38 : 0.24, 0.04, delay, 0.012);
+      });
+    }
+  }
+
+  playDraw() {
+    if (!this._ready()) return;
+    this._tone('sine', 293.66, 261.63, 0.24, 0.08, 0, 0.012);
+    this._tone('triangle', 261.63, 246.94, 0.22, 0.055, 0.06, 0.012);
+  }
 }

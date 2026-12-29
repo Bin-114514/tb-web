@@ -880,6 +880,21 @@ export class GameRenderer {
           this.texts.push({ x: ev.x, y: ev.y - 42, text: '力竭!', color: '#f87171', size: 16, life: 0.72, maxLife: 0.72 });
           break;
         }
+        case 'draw_interrupt': {
+          const col = ev.reason === 'electro' ? '#38bdf8' : '#fb923c';
+          this.particles.push({
+            kind: 'ring',
+            x: ev.x,
+            y: ev.y,
+            r: 6,
+            maxR: 34,
+            color: col,
+            life: 0.24,
+            maxLife: 0.24,
+          });
+          this.texts.push({ x: ev.x, y: ev.y - 18, text: '打断!', color: col, size: 20, life: 0.92, maxLife: 0.92 });
+          break;
+        }
         case 'boss_spawn': {
           this.banner = {
             text: ev.name || 'BOSS!',

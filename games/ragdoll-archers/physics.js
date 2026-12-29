@@ -282,7 +282,9 @@ export class PhysicsWorld {
     this.bossesKilled = 0;
     this.bossActive = false;
     this.winner = -1;
+    this.winnerSide = null;
     this.matchWinner = -1;
+    this.matchWinnerSide = null;
     this.winReason = '';
     this.pendingEquipment = [createEmptyEquip(), createEmptyEquip()];
     this.playerGold = [0, 0];
@@ -383,7 +385,9 @@ export class PhysicsWorld {
     this.wave = w;
     this.bossesKilled = Math.floor((w - 1) / 5);
     this.winner = -1;
+    this.winnerSide = null;
     this.matchWinner = -1;
+    this.matchWinnerSide = null;
     if (this.mode === 'solo' && this.archers?.[0]?.alive) {
       this.soloCarryHp = clamp(this.archers[0].hp, 1, this.playerStats.maxHp);
     }
@@ -438,7 +442,9 @@ export class PhysicsWorld {
     this.round = 1;
     this.wave = 1;
     this.kills = 0;
+    this.winnerSide = null;
     this.matchWinner = -1;
+    this.matchWinnerSide = null;
     this.selectedSlots = [0, 0];
     this._setupRound();
   }
@@ -546,6 +552,7 @@ export class PhysicsWorld {
     this.tick = 0;
     this.time = 0;
     this.winner = -1;
+    this.winnerSide = null;
     this.winReason = '';
     this.hitstopTimer = 0;
     this.slowMoTimer = 0;
@@ -1063,6 +1070,7 @@ export class PhysicsWorld {
       alive: true,
       crouching: false,
       stunTimer: 0,
+      interruptTimer: 0,
       jumpCd: 0,
       burnTimer: 0,
       poisonTimer: 0,
@@ -1156,7 +1164,7 @@ export class PhysicsWorld {
   shoot(pid, angle, forceWeak = false) {
     const a = this._getArcherById(pid);
     if (!a || !a.alive || this.winner !== -1) return false;
-    if (!forceWeak && (a.exhaustedLock > 0 || a.nockCooldown > 0)) return false;
+    if (!forceWeak && (a.exhaustedLock > 0 || a.nockCooldown > 0 || a.interruptTimer > 0)) return false;
 
     const isBabyP1 = this._isBabyP1(a);
     const minDraw = isBabyP1 ? BABY_MIN_DRAW : MIN_DRAW;
@@ -1475,6 +1483,7 @@ export class PhysicsWorld {
     const { Body } = this.M;
     a.jumpCd = Math.max(0, a.jumpCd - dt);
     a.stunTimer = Math.max(0, a.stunTimer - dt);
+    a.interruptTimer = Math.max(0, a.interruptTimer - dt);
     a.burnTimer = Math.max(0, a.burnTimer - dt);
     a.exhaustedLock = Math.max(0, a.exhaustedLock - dt);
     a.nockCooldown = Math.max(0, a.nockCooldown - dt);
@@ -1500,6 +1509,7 @@ export class PhysicsWorld {
       a.nockCooldown = 0;
       a.rapidStack = 0;
       a.tremor = 0;
+      a.interruptTimer = 0;
       return;
     }
 
@@ -1517,7 +1527,7 @@ export class PhysicsWorld {
     a.crouching = this.winner === -1 && Boolean(inp.crouch) && Math.abs(wrapAngle(a.parts.torso.angle)) <= 0.85;
 
     // Layer 1 & 2: Time-gated draw progress + gentle hold drain.
-    const wantsAim = this.winner === -1 && inp.aim && a.exhaustedLock <= 0 && a.nockCooldown <= 0 && a.stunTimer <= 0.05;
+    const wantsAim = this.winner === -1 && inp.aim && a.exhaustedLock <= 0 && a.nockCooldown <= 0 && a.interruptTimer <= 0;
     if (wantsAim) {
       const targetDraw = clamp(inp.pwr, 0, 1);
       a.aiming = true;
@@ -1751,6 +1761,7 @@ export class PhysicsWorld {
       this.M.Composite.remove(this.engine.world, boss.shieldBody);
       boss.shieldBody = null;
       boss.stunTimer = Math.max(boss.stunTimer, 1.2);
+      boss.interruptTimer = Math.max(boss.interruptTimer, 1.2);
       boss.aiming = false;
       boss.draw = 0;
       boss.power = 0;
@@ -1795,6 +1806,7 @@ export class PhysicsWorld {
     target.stamina = target.stats.maxStamina;
     target.exhaustedLock = 0;
     target.stunTimer = 0;
+    target.interruptTimer = 0;
     target.poisonTimer = 0;
     target.electroTimer = 0;
     target.burnTimer = 0;
@@ -1862,6 +1874,53 @@ export class PhysicsWorld {
       });
     }
     return reduced;
+  }
+
+  _interruptArcherDraw(target, duration = 0.45, reason = 'heavy') {
+    if (!target || !target.alive) return false;
+    // Baby mode player is completely immune to all draw interruptions.
+    if (this._isBabyP1(target)) return false;
+
+    const dur = target.isBoss ? duration * 0.45 : duration;
+    const wasDrawing = Boolean(target.aiming || target.draw > 0.02);
+    target.interruptTimer = Math.max(target.interruptTimer, dur);
+    target.stunTimer = Math.max(target.stunTimer, dur);
+    target.aiming = false;
+    target.draw = 0;
+    target.power = 0;
+
+    const ai = this.aiById?.get(target.id);
+    if (ai && (ai.phase === 'draw' || ai.phase === 'lock')) {
+      ai.phase = 'think';
+      ai.timer = Math.max(ai.timer || 0, 0.55);
+      ai.sniperLockTimer = 0;
+      ai.sniperLockStarted = false;
+      ai.chargeGlow = 0;
+    }
+
+    if (wasDrawing) {
+      this.events.push({
+        e: 'draw_interrupt',
+        p: target.id,
+        reason,
+        x: Math.round(target.parts.head.position.x),
+        y: Math.round(target.parts.head.position.y - 20 * target.scale),
+      });
+    }
+    return wasDrawing;
+  }
+
+  _resolveDeferredPvpOutcome(reason = '同归于尽') {
+    if (this.mode !== 'pvp' || this.winner !== -1) return;
+    const p0Alive = Boolean(this.archers?.[0]?.alive);
+    const p1Alive = Boolean(this.archers?.[1]?.alive);
+    if (!p0Alive && !p1Alive) {
+      this._finishRound(2, reason === 'cliff' ? '同归于尽 · 坠渊' : '同归于尽');
+    } else if (!p0Alive) {
+      this._finishRound(1, reason === 'cliff' ? '坠入深渊' : '爆破终结');
+    } else if (!p1Alive) {
+      this._finishRound(0, reason === 'cliff' ? '坠入深渊' : '爆破终结');
+    }
   }
 
   _triggerDramaticSlowMo() {
@@ -1978,7 +2037,7 @@ export class PhysicsWorld {
         return dealt;
       }
 
-      if (this.winner === -1) {
+      if (this.winner === -1 && !(opts.deferWinCheck && this.mode === 'pvp')) {
         const winId = target.id === 0 ? 1 : 0;
         const label =
           reason === 'cliff'
@@ -2003,19 +2062,30 @@ export class PhysicsWorld {
     this.winReason = reason;
 
     if (this.mode === 'pvp') {
-      this.scores[winnerId] += 1;
+      const winnerSide = winnerId === 0 ? 'p1' : winnerId === 1 ? 'p2' : 'draw';
+      this.winnerSide = winnerSide;
+      if (winnerId === 0 || winnerId === 1) {
+        this.scores[winnerId] += 1;
+      }
       this.events.push({
         e: 'round_win',
         winner: winnerId,
+        winnerSide,
+        p1Score: this.scores[0],
+        p2Score: this.scores[1],
         reason,
         round: this.round,
         scores: [this.scores[0], this.scores[1]],
       });
-      if (this.scores[winnerId] >= BO5_WINS) {
+      if ((winnerId === 0 || winnerId === 1) && this.scores[winnerId] >= BO5_WINS) {
         this.matchWinner = winnerId;
+        this.matchWinnerSide = winnerSide;
         this.events.push({
           e: 'match_win',
           winner: winnerId,
+          winnerSide,
+          p1Score: this.scores[0],
+          p2Score: this.scores[1],
           reason,
           scores: [this.scores[0], this.scores[1]],
           round: this.round,
@@ -2024,6 +2094,7 @@ export class PhysicsWorld {
     } else {
       // Solo Endless mode
       if (winnerId === 0) {
+        this.winnerSide = 'p1';
         if (!opts.skipKillInc) {
           this.kills += 1;
           this.scores[0] = this.kills;
@@ -2044,16 +2115,24 @@ export class PhysicsWorld {
         this.events.push({
           e: 'round_win',
           winner: 0,
+          winnerSide: 'p1',
+          p1Score: this.scores[0],
+          p2Score: this.scores[1],
           reason,
           wave: this.wave,
           kills: this.kills,
           scores: [this.scores[0], this.scores[1]],
         });
       } else {
+        this.winnerSide = 'p2';
         this.matchWinner = 1;
+        this.matchWinnerSide = 'p2';
         this.events.push({
           e: 'match_win',
           winner: 1,
+          winnerSide: 'p2',
+          p1Score: this.scores[0],
+          p2Score: this.scores[1],
           reason,
           wave: this.wave,
           kills: this.kills,
@@ -2225,11 +2304,13 @@ export class PhysicsWorld {
 
       // Helmet protection check on headshot
       let helmetBlocked = false;
+      let helmetJustBroke = false;
       if (isHead && target.helmet > 0) {
         helmetBlocked = true;
         if (HELMET_SHATTER_ARROWS.has(arrow.type)) {
           target.helmet = 0;
           target.equipment.helmet = false;
+          helmetJustBroke = true;
           this._spawnDroppedHelmet(target, vx, vy);
           this.events.push({
             e: 'helmet_pop',
@@ -2243,6 +2324,7 @@ export class PhysicsWorld {
           const broken = target.helmet <= 0;
           if (broken) {
             target.equipment.helmet = false;
+            helmetJustBroke = true;
             this._spawnDroppedHelmet(target, vx, vy);
           }
           this.events.push({
@@ -2363,6 +2445,7 @@ export class PhysicsWorld {
           x: Math.round(hitX),
           y: Math.round(hitY),
         });
+        this._interruptArcherDraw(target, ELECTRO_STUN, 'electro');
       } else if (arrow.type === 'balloon') {
         this._attachBalloon(other, partInfo.archerId, hitX, hitY);
       } else if (arrow.type === 'vampire') {
@@ -2380,6 +2463,17 @@ export class PhysicsWorld {
             tx: Math.round(owner.parts.torso.position.x),
             ty: Math.round(owner.parts.torso.position.y),
           });
+        }
+      }
+
+      // Tiered draw interruption: only heavy/CC hits or unhelmeted/helmet-breaking headshots interrupt.
+      if (target.alive) {
+        if (arrow.type === 'mace') {
+          this._interruptArcherDraw(target, 0.55, 'mace');
+        } else if (arrow.type === 'siege_bolt' || arrowDef.interruptsDraw) {
+          this._interruptArcherDraw(target, 0.55, 'siege_bolt');
+        } else if (isHead && (!helmetBlocked || helmetJustBroke)) {
+          this._interruptArcherDraw(target, helmetJustBroke ? 0.45 : 0.55, 'headshot');
         }
       }
 
@@ -2558,7 +2652,7 @@ export class PhysicsWorld {
             count: 10,
             r: 7,
           });
-          const dealt = this._applyDamage(a, dmg, a.parts.torso.position.x, a.parts.torso.position.y - 18, 'explosion', { friendlyFire: isFriendlyFire });
+          const dealt = this._applyDamage(a, dmg, a.parts.torso.position.x, a.parts.torso.position.y - 18, 'explosion', { friendlyFire: isFriendlyFire, deferWinCheck: this.mode === 'pvp' });
           if (isFriendlyFire && dealt > 0) {
             this.events.push({
               e: 'friendly_fire',
@@ -2569,6 +2663,9 @@ export class PhysicsWorld {
               x: Math.round(a.parts.torso.position.x),
               y: Math.round(a.parts.torso.position.y - 18),
             });
+          }
+          if (a.alive) {
+            this._interruptArcherDraw(a, Math.max(0.28, stunMax * falloff), 'explosion');
           }
         }
         a.stunTimer = Math.max(a.stunTimer, stunMax * falloff * (a.isBoss ? 0.5 : 1));
@@ -2644,6 +2741,9 @@ export class PhysicsWorld {
       for (const b of chainBombs) {
         this._triggerExplosion(b.x, b.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, depth + 1, { upForce: -0.018, stunMax: 0.5 });
       }
+    }
+    if (depth === 0) {
+      this._resolveDeferredPvpOutcome('explosion');
     }
   }
 
@@ -3462,8 +3562,8 @@ export class PhysicsWorld {
       }
 
       const restFloor = me.isBoss ? 18 : me.arrowType === 'default' ? 24 : 45;
-      if (me.stunTimer > 0.05 || me.exhaustedLock > 0 || me.nockCooldown > 0 || (ai.phase === 'think' && me.stamina < restFloor)) {
-        if (ai.phase === 'draw' && (me.exhaustedLock > 0 || me.stunTimer > 0.1)) {
+      if (me.interruptTimer > 0 || me.exhaustedLock > 0 || me.nockCooldown > 0 || (ai.phase === 'think' && me.stamina < restFloor)) {
+        if ((ai.phase === 'draw' || ai.phase === 'lock') && (me.exhaustedLock > 0 || me.interruptTimer > 0)) {
           ai.phase = 'think';
           ai.timer = 0.55;
           ai.sniperLockTimer = 0;
@@ -3749,10 +3849,11 @@ export class PhysicsWorld {
           if (a.id === 0 && this.mode === 'solo' && (a.extraLives || 0) > 0) {
             this._triggerRevive(a);
           } else {
-            this._applyDamage(a, 999, a.parts.torso.position.x, WORLD_H - 20, 'cliff');
+            this._applyDamage(a, 999, a.parts.torso.position.x, WORLD_H - 20, 'cliff', { deferWinCheck: this.mode === 'pvp' });
           }
         }
       }
+      this._resolveDeferredPvpOutcome('cliff');
     }
   }
 
@@ -3817,8 +3918,12 @@ export class PhysicsWorld {
       tm: this.waveTotalEnemies || 1,
       ul: this.unlockedSlots,
       sc: [this.scores[0], this.scores[1]],
+      p1Score: this.scores[0],
+      p2Score: this.scores[1],
       w: this.winner,
+      winnerSide: this.winnerSide,
       mw: this.matchWinner,
+      matchWinnerSide: this.matchWinnerSide,
       wr: this.winReason,
       sl: r2(this.slowMoFactor),
       pl: this.mode === 'solo' ? this.wavePlatforms : null,
