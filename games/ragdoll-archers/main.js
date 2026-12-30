@@ -2508,6 +2508,7 @@ function startHostMatch() {
   renderState = snap;
   net.send({ t: 'init', snap, randomMode, shop: buildShopPayload() });
   updateHud(renderState);
+  syncPvpFreezeState();
 }
 
 function resetMatchHost() {
@@ -2585,6 +2586,7 @@ function resetMatchHost() {
   updateHud(renderState);
   if (mode === 'host') {
     net.send({ t: 'reset', snap, shop: buildShopPayload() });
+    syncPvpFreezeState();
   }
 }
 
@@ -2908,6 +2910,10 @@ net.onMessage = (msg) => {
         setTouchControlsVisible(true);
         if (ui.shopModal) ui.shopModal.classList.add('hidden');
       }
+      if (isTabHidden() && net.connected) {
+        net.send({ t: 'client_vis', hidden: true });
+      }
+      syncPvpFreezeState();
     } else if (msg.t === 'st') {
       applyClientSnapshot(msg);
     } else if (msg.t === 'link_pause') {
@@ -3060,6 +3066,10 @@ net.onMessage = (msg) => {
         setTouchControlsVisible(true);
         if (ui.shopModal) ui.shopModal.classList.add('hidden');
       }
+      if (isTabHidden() && net.connected) {
+        net.send({ t: 'client_vis', hidden: true });
+      }
+      syncPvpFreezeState();
     } else if (msg.t === 'rv' && Array.isArray(msg.votes)) {
       rematchVotes = [Boolean(msg.votes[0]), Boolean(msg.votes[1])];
       updateRematchText();

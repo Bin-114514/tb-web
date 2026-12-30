@@ -1463,3 +1463,114 @@ test('symmetric PvP background pause handles client hide, dual hide, countdown f
     afterLobbyHidden: false,
   });
 });
+
+test('symmetric PvP background pause syncs immediately when a peer is already hidden on match start or rematch', async () => {
+  // 1) Host already hidden during startHostMatch() and resetMatchHost() without calling frame()
+  const host = await loadGame();
+  const hRes = host.run(`
+    const sent = [];
+    net.isHost = true;
+    net.connected = true;
+    net.conn = { open: true };
+    net.send = (msg) => { sent.push(msg); return true; };
+    document.hidden = true;
+    document.visibilityState = 'hidden';
+
+    startHostMatch();
+    const startTypes = sent.map((m) => m.t);
+    const startPause = sent[1];
+    const startFrozen = isPvpHostFrozen();
+    const startWasFrozen = wasPvpFrozen;
+    const startOverlayVisible = !ui.pvpWaitOverlay.classList.contains('hidden');
+
+    showPvpMatchResult({ winnerSide: 'p1', p1Score: 3, p2Score: 1 });
+    sent.length = 0;
+    rematchVotes[0] = true;
+    net.onMessage({ t: 'rematch' });
+    const rematchTypes = sent.map((m) => m.t);
+    const rematchPause = sent[1];
+    const rematchFrozen = isPvpHostFrozen();
+    const rematchWasFrozen = wasPvpFrozen;
+    const rematchOverlayVisible = !ui.pvpWaitOverlay.classList.contains('hidden');
+
+    ({
+      startTypes,
+      startPause,
+      startFrozen,
+      startWasFrozen,
+      startOverlayVisible,
+      rematchTypes,
+      rematchPause,
+      rematchFrozen,
+      rematchWasFrozen,
+      rematchOverlayVisible,
+    });
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(hRes)), {
+    startTypes: ['init', 'link_pause'],
+    startPause: { t: 'link_pause', paused: true, reason: 'host_hidden' },
+    startFrozen: true,
+    startWasFrozen: true,
+    startOverlayVisible: true,
+    rematchTypes: ['reset', 'link_pause'],
+    rematchPause: { t: 'link_pause', paused: true, reason: 'host_hidden' },
+    rematchFrozen: true,
+    rematchWasFrozen: true,
+    rematchOverlayVisible: true,
+  });
+
+  // 2) Client already hidden when receiving init and reset
+  const client = await loadGame();
+  const cRes = client.run(`
+    const sent = [];
+    net.isHost = false;
+    net.connected = true;
+    net.conn = { open: true };
+    net.send = (msg) => { sent.push(msg); return true; };
+    const snap = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }],
+    };
+    const shop = { mode: 'pvp', gold: [45, 45], equip: [{}, {}], ready: [false, false], timer: 25 };
+    document.hidden = true;
+    document.visibilityState = 'hidden';
+
+    net.onMessage({ t: 'init', snap, shop });
+    const initSent = sent.slice();
+    const initFrozen = isPvpClientFrozen();
+    const initWasFrozen = wasPvpFrozen;
+    const initOverlayVisible = !ui.pvpWaitOverlay.classList.contains('hidden');
+    const initWaitTitle = ui.pvpWaitTitle.textContent;
+
+    showPvpMatchResult({ winnerSide: 'p1', p1Score: 3, p2Score: 1 });
+    sent.length = 0;
+    net.onMessage({ t: 'reset', snap, shop });
+    const resetSent = sent.slice();
+    const resetFrozen = isPvpClientFrozen();
+    const resetWasFrozen = wasPvpFrozen;
+    const resetOverlayVisible = !ui.pvpWaitOverlay.classList.contains('hidden');
+
+    ({
+      initSent,
+      initFrozen,
+      initWasFrozen,
+      initOverlayVisible,
+      initWaitTitle,
+      resetSent,
+      resetFrozen,
+      resetWasFrozen,
+      resetOverlayVisible,
+    });
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(cRes)), {
+    initSent: [{ t: 'client_vis', hidden: true }],
+    initFrozen: true,
+    initWasFrozen: true,
+    initOverlayVisible: true,
+    initWaitTitle: '你已切出，对局已暂停',
+    resetSent: [{ t: 'client_vis', hidden: true }],
+    resetFrozen: true,
+    resetWasFrozen: true,
+    resetOverlayVisible: true,
+  });
+});
