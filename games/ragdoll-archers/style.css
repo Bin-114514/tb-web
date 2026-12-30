@@ -132,8 +132,28 @@ html, body {
   border-radius: 12px;
   background: rgba(12, 16, 23, 0.84);
   backdrop-filter: blur(8px);
-  border: 1px solid rgba(248, 113, 113, 0.36);
+  border: 1px solid var(--boss-accent, rgba(248, 113, 113, 0.36));
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.boss-hud-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1.5px solid var(--boss-accent, rgba(248, 113, 113, 0.55));
+  background: #0f141b;
+  box-shadow: 0 0 12px rgba(0, 0, 0, 0.5);
+}
+
+.boss-hud-content {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2383,6 +2403,12 @@ html, body {
     width: min(280px, 56vw);
     padding: 4px 10px 5px;
     border-radius: 10px;
+    gap: 8px;
+  }
+  .boss-hud-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
   }
   .boss-hud-name {
     font-size: 10.5px;
@@ -2474,8 +2500,15 @@ html, body {
 /* Narrow Portrait HUD Stacking */
 @media (max-width: 640px) {
   .hud {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 6px;
+  }
+  .player-hud {
+    min-width: 0;
+  }
+  .equip-strip {
+    flex-wrap: wrap;
+    min-width: 0;
   }
   .arrow-dock {
     grid-column: 1 / -1;
@@ -2500,14 +2533,49 @@ html, body {
   }
 }
 
+@media (max-width: 420px) {
+  .arrow-dock {
+    padding: 4px;
+    gap: 3px;
+  }
+  .dock-slot {
+    width: 42px;
+    height: 44px;
+  }
+}
+
 @media (max-width: 640px) and (orientation: portrait) {
   .touch-controls:not(.hidden) {
     flex-direction: row;
-    bottom: calc(max(8px, env(safe-area-inset-bottom)) + 126px);
+    bottom: calc(max(8px, env(safe-area-inset-bottom)) + var(--touch-controls-portrait-offset, 176px));
   }
   .touch-btn {
     width: 72px;
     height: 46px;
+  }
+}
+
+/* Keep the quiver between the two meters on short, narrow phones. */
+@media (orientation: landscape) and (min-width: 520px) and (max-width: 700px) {
+  .hud {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    gap: 4px;
+  }
+  .arrow-dock {
+    grid-column: auto;
+    order: 0;
+    padding: 4px;
+    gap: 3px;
+  }
+  .dock-slot { width: 42px; height: 44px; }
+  .player-hud { min-width: 0; padding: 4px; }
+  .equip-strip { flex-wrap: wrap; }
+  .equip-mini:not(.owned) { display: none; }
+}
+
+@media (pointer: coarse) and (min-width: 961px) and (min-height: 541px) {
+  .touch-controls:not(.hidden) {
+    bottom: calc(max(12px, env(safe-area-inset-bottom)) + 124px);
   }
 }
 

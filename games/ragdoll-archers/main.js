@@ -81,6 +81,14 @@ const INTERP_WINDOW_MS = 36;
 const PVP_ROUND_DELAY_MS = 1800;
 const SOLO_WAVE_DELAY_MS = 1200;
 
+const BOSS_AVATAR_URLS = {
+  colossus: './assets/boss-colossus.webp',
+  bulwark: './assets/boss-bulwark.webp',
+  sniper: './assets/boss-sniper.webp',
+  siege: './assets/boss-siege.webp',
+  pyro: './assets/boss-pyro.webp',
+};
+
 const $ = (id) => document.getElementById(id);
 
 const ui = {
@@ -98,6 +106,7 @@ const ui = {
   soloMetaText: $('soloMetaText'),
   soloModeTag: $('soloModeTag'),
   bossHudBar: $('bossHudBar'),
+  bossHudAvatar: $('bossHudAvatar'),
   bossHudName: $('bossHudName'),
   bossHudHpText: $('bossHudHpText'),
   bossHudHpFill: $('bossHudHpFill'),
@@ -730,6 +739,45 @@ if (ui.btnFullscreen) {
   syncFullscreenUI();
 }
 
+const PORTRAIT_OVERLAY_MEDIA = '(orientation: portrait) and (max-width: 899px)';
+const portraitQuery = window.matchMedia?.(PORTRAIT_OVERLAY_MEDIA);
+
+function isPortraitOverlayVisible() {
+  if (!ui.portraitOverlay || ui.portraitOverlay.classList.contains('dismissed')) return false;
+  if (typeof window.matchMedia === 'function') {
+    return Boolean((portraitQuery ?? window.matchMedia(PORTRAIT_OVERLAY_MEDIA))?.matches);
+  }
+  if (
+    typeof window.innerWidth === 'number' &&
+    typeof window.innerHeight === 'number' &&
+    window.innerWidth > 0 &&
+    window.innerHeight > 0
+  ) {
+    return window.innerWidth <= 899 && window.innerHeight >= window.innerWidth;
+  }
+  return false;
+}
+
+function isSoloPortraitBlocked() {
+  return mode === 'solo' && isPortraitOverlayVisible();
+}
+
+function syncPortraitOverlayState() {
+  if (!isSoloPortraitBlocked()) return false;
+  cancelLocalDrag(false);
+  resetCrouch();
+  if (world) {
+    world.setInput(0, {
+      crouch: false,
+      aim: false,
+      ang: drag.angle,
+      pwr: 0,
+      slot: activeSlot,
+    });
+  }
+  return true;
+}
+
 function sendClientInput(force = false) {
   if (mode !== 'client') return;
   const now = performance.now();
@@ -771,7 +819,7 @@ function selectSlot(idx, withFeedback = false) {
 }
 
 function triggerJump() {
-  if (mode === 'lobby' || phase === 'shop' || paused || !renderState || renderState.w !== -1) return;
+  if (mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || !renderState || renderState.w !== -1) return;
   if (isModalOpen(ui.victoryModal) || isModalOpen(ui.roomModal) || isModalOpen(ui.shopModal)) return;
   sfx.unlock();
   if (mode === 'client') {
@@ -817,7 +865,10 @@ function handleEventsForAudioAndVFX(events) {
         sfx.playDrawCancel();
         break;
       case 'draw_interrupt':
-        if (pid === me) sfx.resetDraw();
+        if (pid === me) {
+          cancelLocalDrag(true);
+          sfx.resetDraw();
+        }
         break;
       case 'hit':
         sfx.playHit(Boolean(ev.crit || ev.isCrit || (ev.dmg && ev.dmg >= 25)));
@@ -1564,6 +1615,22 @@ function updateHud(state) {
       const bi = state.bi;
       if (bi && bi.mh > 0) {
         ui.bossHudBar.classList.remove('hidden');
+        if (ui.bossHudBar.style?.setProperty) {
+          ui.bossHudBar.style.setProperty('--boss-accent', bi.ac || '#f59e0b');
+        }
+        if (ui.bossHudAvatar) {
+          const avatarUrl = bi.k && BOSS_AVATAR_URLS[bi.k];
+          if (avatarUrl) {
+            if (ui.bossHudAvatar.dataset?.bossKey !== bi.k) {
+              ui.bossHudAvatar.src = avatarUrl;
+              if (ui.bossHudAvatar.dataset) ui.bossHudAvatar.dataset.bossKey = bi.k;
+            }
+            ui.bossHudAvatar.alt = bi.n || 'BOSS';
+            ui.bossHudAvatar.classList.remove('hidden');
+          } else {
+            ui.bossHudAvatar.classList.add('hidden');
+          }
+        }
         if (ui.bossHudName) ui.bossHudName.textContent = bi.n || 'BOSS';
         if (ui.bossHudHpText) ui.bossHudHpText.textContent = `${Math.max(0, Math.ceil(bi.hp))} / ${Math.ceil(bi.mh)}`;
         if (ui.bossHudHpFill) {
@@ -2376,7 +2443,7 @@ if (ui.touchControls) {
 ui.canvas.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 && e.pointerType === 'mouse') return;
   if (drag.active) return; // Ignore secondary fingers while aiming
-  if (mode === 'lobby' || phase === 'shop' || paused || !renderState || renderState.w !== -1) return;
+  if (mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || !renderState || renderState.w !== -1) return;
   if (isModalOpen(ui.roomModal) || isModalOpen(ui.pauseModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
 
   const pid = localPlayerId();
@@ -2462,11 +2529,17 @@ window.addEventListener('blur', () => {
 const handleViewportResize = () => {
   renderer.resize();
   syncFullscreenUI();
+  syncPortraitOverlayState();
 };
 window.addEventListener('resize', handleViewportResize, { passive: true });
 window.addEventListener('orientationchange', handleViewportResize, { passive: true });
 document.addEventListener('fullscreenchange', handleViewportResize);
 document.addEventListener('webkitfullscreenchange', handleViewportResize);
+if (portraitQuery?.addEventListener) {
+  portraitQuery.addEventListener('change', syncPortraitOverlayState);
+} else {
+  portraitQuery?.addListener?.(syncPortraitOverlayState);
+}
 if (typeof ResizeObserver === 'function' && ui.stage) {
   new ResizeObserver(() => renderer.resize()).observe(ui.stage);
 }
@@ -2489,7 +2562,7 @@ function handleKeyDown(e) {
     return;
   }
 
-  if (typing || mode === 'lobby' || phase === 'shop' || paused || isModalOpen(ui.shopModal)) return;
+  if (typing || mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || isModalOpen(ui.shopModal)) return;
 
   if (e.code === 'KeyA' || e.code === 'ArrowLeft') {
     e.preventDefault();
@@ -2522,7 +2595,7 @@ window.addEventListener('keyup', (e) => {
 });
 
 window.addEventListener('wheel', (e) => {
-  if (mode === 'lobby' || phase === 'shop' || paused || isModalOpen(ui.roomModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
+  if (mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || isModalOpen(ui.roomModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
   if (Math.abs(e.deltaY) < 4) return;
   selectSlot(activeSlot + (e.deltaY > 0 ? 1 : -1), true);
 }, { passive: true });
@@ -2597,6 +2670,7 @@ if (ui.btnTouchCrouch) {
   ui.btnTouchCrouch.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (isSoloPortraitBlocked()) return;
     try { ui.btnTouchCrouch.setPointerCapture(e.pointerId); } catch {}
     touchCrouchPointers.add(e.pointerId);
     sfx.unlock();
@@ -2894,8 +2968,11 @@ function frame(now) {
       }
       accumulator = 0;
     } else {
-      const freezeSim = mode === 'solo' && paused;
-      if (!freezeSim) {
+      const portraitBlocked = syncPortraitOverlayState();
+      const freezeSim = mode === 'solo' && (paused || portraitBlocked);
+      if (freezeSim) {
+        accumulator = 0;
+      } else {
         world.setInput(0, {
           crouch: keys.crouch,
           aim: drag.active,

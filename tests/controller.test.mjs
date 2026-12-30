@@ -300,3 +300,163 @@ test('HUD balloon status pill reads bc instead of boss flag bo', async () => {
   game.run('renderStatusPills(ui.p2Status, { bo: 1, bc: 2, ps: 0, el: 0, bn: 0, rs: 0, ex: 0 })');
   assert.ok(p2Status.innerHTML.includes('浮空'));
 });
+
+test('visible portraitOverlay freezes solo simulation and clears held aim/crouch without changing manual pause, and never pauses PvP', async () => {
+  // matchMedia path: portrait freeze, rotate resume, dismiss resume, and PvP unaffected
+  const solo = await loadGame();
+  let matchesPortrait = false;
+  const mqListeners = [];
+  solo.run('window').matchMedia = () => ({
+    get matches() { return matchesPortrait; },
+    addEventListener(type, fn) { if (type === 'change') mqListeners.push(fn); },
+  });
+  solo.run('startSolo()');
+  solo.run('drag.active = true; drag.pointerId = 1; drag.power = 0.7; keyCrouchHeld = true; touchCrouchPointers.add(2); syncCrouch();');
+  const tickBefore = solo.run('world.tick');
+  solo.run('frame(lastFrameMs + 40)');
+  assert.ok(solo.run('world.tick') > tickBefore);
+
+  // Portrait active (not dismissed): clears held aim/crouch & freezes solo without touching paused
+  matchesPortrait = true;
+  solo.run('handleViewportResize()');
+  assert.equal(solo.run('drag.active'), false);
+  assert.equal(solo.run('drag.power'), 0);
+  assert.equal(solo.run('keys.crouch'), false);
+  assert.equal(solo.run('keyCrouchHeld'), false);
+  assert.equal(solo.run('touchCrouchPointers.size'), 0);
+  assert.equal(solo.run('world.inputs[0].aim'), false);
+  assert.equal(solo.run('world.inputs[0].crouch'), false);
+  assert.equal(solo.run('paused'), false);
+  assert.ok(solo.element('pauseModal').classList.contains('hidden'));
+
+  const tickFrozen = solo.run('world.tick');
+  solo.run('frame(lastFrameMs + 40)');
+  assert.equal(solo.run('world.tick'), tickFrozen);
+
+  // Rotate to landscape: resumes without changing manual pause
+  matchesPortrait = false;
+  solo.run('frame(lastFrameMs + 40)');
+  assert.ok(solo.run('world.tick') > tickFrozen);
+  assert.equal(solo.run('paused'), false);
+
+  // Return to portrait: freezes again; dismiss overlay: resumes without changing manual pause
+  matchesPortrait = true;
+  const tickFrozenAgain = solo.run('world.tick');
+  solo.run('frame(lastFrameMs + 40)');
+  assert.equal(solo.run('world.tick'), tickFrozenAgain);
+  solo.element('btnDismissPortrait').listeners.get('click')();
+  assert.ok(solo.element('portraitOverlay').classList.contains('dismissed'));
+  solo.run('frame(lastFrameMs + 40)');
+  assert.ok(solo.run('world.tick') > tickFrozenAgain);
+  assert.equal(solo.run('paused'), false);
+
+  // innerWidth/innerHeight fallback: 899 vs 900 boundary & manual pause preserved across dismiss/rotate
+  const manual = await loadGame();
+  manual.run('startSolo()');
+  manual.run('window.innerWidth = 900; window.innerHeight = 1200;');
+  const tick900 = manual.run('world.tick');
+  manual.run('frame(lastFrameMs + 40)');
+  assert.ok(manual.run('world.tick') > tick900);
+
+  manual.run('setPaused(true)');
+  assert.equal(manual.run('paused'), true);
+  manual.run('window.innerWidth = 899; window.innerHeight = 1200; handleViewportResize();');
+  assert.equal(manual.run('paused'), true);
+  const tickPaused = manual.run('world.tick');
+  manual.element('btnDismissPortrait').listeners.get('click')();
+  manual.run('window.innerWidth = 900; window.innerHeight = 1200; handleViewportResize(); frame(lastFrameMs + 40);');
+  assert.equal(manual.run('paused'), true);
+  assert.equal(manual.element('pauseModal').classList.contains('hidden'), false);
+  assert.equal(manual.run('world.tick'), tickPaused);
+  manual.run('setPaused(false); frame(lastFrameMs + 40);');
+  assert.ok(manual.run('world.tick') > tickPaused);
+
+  // PvP never pauses or clears held aim/crouch when portrait overlay is visible
+  const pvp = await loadGame();
+  pvp.run('window').matchMedia = () => ({ matches: true });
+  pvp.run('startHostMatch(); closeShopAndStartRoundHost();');
+  pvp.run('drag.active = true; drag.pointerId = 1; drag.power = 0.7; keyCrouchHeld = true; syncCrouch();');
+  const pvpTickBefore = pvp.run('world.tick');
+  pvp.run('handleViewportResize(); frame(lastFrameMs + 40);');
+  assert.equal(pvp.run('paused'), false);
+  assert.equal(pvp.run('drag.active'), true);
+  assert.equal(pvp.run('keys.crouch'), true);
+  assert.ok(pvp.run('world.tick') > pvpTickBefore);
+});
+
+test('local draw_interrupt cancels local drag (including client notify host) without cancelling opponent', async () => {
+  // Solo (local id 0)
+  const solo = await loadGame();
+  solo.run('startSolo()');
+  solo.run('drag.active = true; drag.pointerId = 1; drag.power = 0.8;');
+  solo.run("handleEventsForAudioAndVFX([{ e: 'draw_interrupt', p: 1 }])");
+  assert.equal(solo.run('drag.active'), true);
+  assert.equal(solo.run('drag.power'), 0.8);
+  solo.run("handleEventsForAudioAndVFX([{ e: 'draw_interrupt', p: 0 }])");
+  assert.equal(solo.run('drag.active'), false);
+  assert.equal(solo.run('drag.pointerId'), null);
+  assert.equal(solo.run('drag.power'), 0);
+
+  // Host (local id 0)
+  const host = await loadGame();
+  host.run('startHostMatch(); closeShopAndStartRoundHost();');
+  host.run('drag.active = true; drag.pointerId = 2; drag.power = 0.65;');
+  host.run("handleEventsForAudioAndVFX([{ e: 'draw_interrupt', p: 1 }])");
+  assert.equal(host.run('drag.active'), true);
+  assert.equal(host.run('drag.power'), 0.65);
+  host.run("handleEventsForAudioAndVFX([{ e: 'draw_interrupt', p: 0 }])");
+  assert.equal(host.run('drag.active'), false);
+  assert.equal(host.run('drag.pointerId'), null);
+  assert.equal(host.run('drag.power'), 0);
+
+  // Client (local id 1): notifies host when local drag is cancelled, ignores opponent
+  const client = await loadGame();
+  client.run(`
+    const sent = [];
+    net.send = (msg) => { sent.push(msg); return true; };
+    net.onMessage({
+      t: 'init',
+      snap: {
+        t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+        p: [
+          { hp: 100, st: 100, al: 1, gd: 45, eq: [] },
+          { hp: 100, st: 100, al: 1, gd: 45, eq: [] },
+        ],
+      },
+    });
+    sent.length = 0;
+    drag.active = true;
+    drag.pointerId = 3;
+    drag.power = 0.75;
+    lastSentAim = true;
+  `);
+
+  client.run(`
+    net.onMessage({
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [
+        { hp: 100, st: 100, al: 1, gd: 45, eq: [] },
+        { hp: 100, st: 100, al: 1, gd: 45, eq: [] },
+      ],
+      ev: [{ e: 'draw_interrupt', p: 0 }],
+    });
+  `);
+  assert.equal(client.run('drag.active'), true);
+  assert.equal(client.run('drag.power'), 0.75);
+  assert.equal(client.run("sent.some((m) => m.t === 'in' && m.aim === false)"), false);
+
+  client.run(`
+    net.onMessage({
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [
+        { hp: 100, st: 100, al: 1, gd: 45, eq: [] },
+        { hp: 100, st: 100, al: 1, gd: 45, eq: [] },
+      ],
+      ev: [{ e: 'draw_interrupt', p: 1 }],
+    });
+  `);
+  assert.equal(client.run('drag.active'), false);
+  assert.equal(client.run('drag.pointerId'), null);
+  assert.equal(client.run('drag.power'), 0);
+  assert.equal(client.run("sent.some((m) => m.t === 'in' && m.aim === false && m.pwr === 0)"), true);
+});

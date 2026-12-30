@@ -1786,16 +1786,27 @@ export class PhysicsWorld {
     return { blocked: true, broken: false };
   }
 
+  _removeBossShield(boss) {
+    if (!boss) return;
+    const shieldBody = boss.shieldBody;
+    if (shieldBody) {
+      this.shieldByBodyId.delete(shieldBody.id);
+      this.M.Composite.remove(this.engine.world, shieldBody);
+      boss.shieldBody = null;
+    }
+    boss.shieldHp = 0;
+    this.stuckArrows = this.stuckArrows.filter(
+      (s) => !(shieldBody && s.targetBody === shieldBody) && !(s.targetPart === 'tower_shield' && s.targetArcherId === boss.id)
+    );
+  }
+
   _damageBossShield(boss, dmg, hitX, hitY) {
     if (this.winner !== -1) return false;
     if (!boss || !boss.shieldBody || boss.shieldHp <= 0) return false;
     const loss = Math.max(0, Number(dmg) || 0);
     boss.shieldHp = Math.max(0, Math.round((boss.shieldHp - loss) * 10) / 10);
     if (boss.shieldHp <= 0) {
-      boss.shieldHp = 0;
-      this.shieldByBodyId.delete(boss.shieldBody.id);
-      this.M.Composite.remove(this.engine.world, boss.shieldBody);
-      boss.shieldBody = null;
+      this._removeBossShield(boss);
       boss.stunTimer = Math.max(boss.stunTimer, 1.2);
       boss.interruptTimer = Math.max(boss.interruptTimer, 1.2);
       boss.aiming = false;
@@ -2035,10 +2046,7 @@ export class PhysicsWorld {
       target.power = 0;
       target.deathTimer = 0;
       if (target.shieldBody) {
-        this.shieldByBodyId.delete(target.shieldBody.id);
-        this.M.Composite.remove(this.engine.world, target.shieldBody);
-        target.shieldBody = null;
-        target.shieldHp = 0;
+        this._removeBossShield(target);
       }
 
       if (this.mode === 'solo' && target.id !== 0) {
@@ -2260,8 +2268,10 @@ export class PhysicsWorld {
         return;
       }
       if (isStickHeavy) {
-        this._damageBossShield(shieldBoss, arrow.type === 'chainsaw' ? 42 : 12, hitX, hitY);
-        this._stickArrow(arrow, other, hitX, hitY, arrow.body.angle, shieldBoss.id, 'tower_shield');
+        const broken = this._damageBossShield(shieldBoss, arrow.type === 'chainsaw' ? 42 : 12, hitX, hitY);
+        if (!broken && shieldBoss.shieldBody && shieldBoss.shieldHp > 0) {
+          this._stickArrow(arrow, other, hitX, hitY, arrow.body.angle, shieldBoss.id, 'tower_shield');
+        }
         this._removeFlyingArrow(arrow);
         return;
       }
@@ -2796,8 +2806,19 @@ export class PhysicsWorld {
   }
 
   _updateStuckArrows(dt) {
-    for (let i = this.stuckArrows.length - 1; i >= 0; i--) {
-      const s = this.stuckArrows[i];
+    const snapshot = this.stuckArrows.slice();
+    for (let i = snapshot.length - 1; i >= 0; i--) {
+      const s = snapshot[i];
+      const idx = this.stuckArrows.indexOf(s);
+      if (idx === -1) continue;
+
+      if (s.targetPart === 'tower_shield') {
+        const shieldOwner = s.targetArcherId >= 0 ? this._getArcherById(s.targetArcherId) : null;
+        if (!shieldOwner || !shieldOwner.shieldBody || shieldOwner.shieldHp <= 0 || shieldOwner.shieldBody !== s.targetBody) {
+          this.stuckArrows.splice(idx, 1);
+          continue;
+        }
+      }
 
       if (s.type === 'tnt') {
         s.fuseElapsed += dt;
@@ -2819,7 +2840,8 @@ export class PhysicsWorld {
         }
         if (s.fuseElapsed >= TNT_FUSE_DURATION) {
           const [wx, wy] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
-          this.stuckArrows.splice(i, 1);
+          const curIdx = this.stuckArrows.indexOf(s);
+          if (curIdx !== -1) this.stuckArrows.splice(curIdx, 1);
           this._triggerExplosion(wx, wy, TNT_EXPLOSION_RADIUS, TNT_MAX_DMG, TNT_MAX_FORCE, 0, { upForce: TNT_UP_FORCE, stunMax: TNT_STUN_MAX, ownerId: s.ownerId });
         }
       } else if (s.type === 'cracker') {
@@ -2827,7 +2849,8 @@ export class PhysicsWorld {
         s.fuseRatio = clamp(s.fuseElapsed / CRACKER_SPLIT_DELAY, 0, 1);
         if (s.fuseElapsed >= CRACKER_SPLIT_DELAY) {
           const [wx, wy] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
-          this.stuckArrows.splice(i, 1);
+          const curIdx = this.stuckArrows.indexOf(s);
+          if (curIdx !== -1) this.stuckArrows.splice(curIdx, 1);
           this.events.push({
             e: 'cracker_pop',
             x: Math.round(wx),
@@ -3742,9 +3765,7 @@ export class PhysicsWorld {
       if (a.deathTimer >= DEAD_CORPSE_LIFETIME) {
         a.removed = true;
         if (a.shieldBody) {
-          this.shieldByBodyId.delete(a.shieldBody.id);
-          this.M.Composite.remove(this.engine.world, a.shieldBody);
-          a.shieldBody = null;
+          this._removeBossShield(a);
         }
         if (Array.isArray(a.constraints)) {
           for (const c of a.constraints) {

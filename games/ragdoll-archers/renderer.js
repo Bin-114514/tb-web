@@ -199,8 +199,8 @@ export class GameRenderer {
     this.vampOrbs = [];
     this.trails = new Map();
     this.platformDecals = [];
-    this.limbDecals = [[], []];
-    this.scarves = [[], []];
+    this.limbDecals = new Map();
+    this.scarves = new Map();
 
     this.shake = 0;
     this.hitFlash = 0;
@@ -210,8 +210,44 @@ export class GameRenderer {
     this.view = { w: WORLD_W, h: WORLD_H, dpr: 1, scale: 1, offsetX: 0, offsetY: 0 };
 
     this._initAtmosphere();
+    this._initArtAssets();
     this._buildLobbyScene();
     this.resize();
+  }
+
+  _initArtAssets() {
+    this.bgImages = {};
+    this.bossAvatars = {};
+    if (typeof Image !== 'function') return;
+
+    const loadImg = (src) => {
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = src;
+      return img;
+    };
+
+    this.bgImages = {
+      moon: loadImg('./assets/bg-moon.webp'),
+      storm: loadImg('./assets/bg-storm.webp'),
+      ember: loadImg('./assets/bg-ember.webp'),
+    };
+    this.bossAvatars = {
+      colossus: loadImg('./assets/boss-colossus.webp'),
+      bulwark: loadImg('./assets/boss-bulwark.webp'),
+      sniper: loadImg('./assets/boss-sniper.webp'),
+      siege: loadImg('./assets/boss-siege.webp'),
+      pyro: loadImg('./assets/boss-pyro.webp'),
+    };
+  }
+
+  _resolveBackdropTheme(state) {
+    if (state && state.bi && state.bi.mh > 0) return 'ember';
+    const arena = this._getArena(state);
+    if (arena && (arena.id === 'fortress_gap' || arena.id === 'sky_bridges' || arena.id === 'narrow_peaks')) {
+      return 'storm';
+    }
+    return 'moon';
   }
 
   resize() {
@@ -306,7 +342,7 @@ export class GameRenderer {
     if (typeof shake === 'boolean') this.settings.shake = shake;
     if (!this.settings.blood) {
       this.platformDecals = [];
-      this.limbDecals = [[], []];
+      this.limbDecals.clear();
     }
   }
 
@@ -317,14 +353,18 @@ export class GameRenderer {
     this.electricArcs = [];
     this.vampOrbs = [];
     this.trails.clear();
-    this.scarves = [[], []];
+    this.scarves.clear();
     this.shake = 0;
     this.hitFlash = 0;
   }
 
   clearDecals() {
     this.platformDecals = [];
-    this.limbDecals = [[], []];
+    this.limbDecals.clear();
+  }
+
+  _archerKey(p, fallbackIdx = 0) {
+    return p && p.id !== undefined && p.id !== null ? p.id : fallbackIdx;
   }
 
   _getArena(state) {
@@ -403,7 +443,7 @@ export class GameRenderer {
           const isCrit = ev.dmg >= 28;
           this._spawnBurst(ev.x, ev.y, isBlast ? '#fb923c' : '#cbd5e1', isBlast ? 12 : 7, isBlast ? 5.2 : 3.8);
           if (this.settings.blood && !isBlast) {
-            this._spawnBloodSpray(ev.x, ev.y, isCrit ? 12 : 7, isCrit ? 5.5 : 3.8, ev.x - (ev.dx || 0));
+            this._spawnBloodSpray(ev.x, ev.y, isCrit ? 12 : 7, isCrit ? 5.5 : 3.8, ev.p);
           }
           if (ev.dmg > 0 && !ev.ff) {
             this.texts.push({
@@ -421,14 +461,14 @@ export class GameRenderer {
         }
         case 'blood_splat': {
           if (this.settings.blood) {
-            this._spawnBloodSpray(ev.x, ev.y, ev.count || 10, 4.4);
+            this._spawnBloodSpray(ev.x, ev.y, ev.count || 10, 4.4, ev.p);
             this._stampDecalNear(ev.x, ev.y, ev.r || 6);
           }
           break;
         }
         case 'headshot': {
           if (this.settings.blood) {
-            this._spawnBloodSpray(ev.x, ev.y, 18, 6.4);
+            this._spawnBloodSpray(ev.x, ev.y, 18, 6.4, ev.p);
           }
           this._spawnBurst(ev.x, ev.y, '#fde047', 12, 5.6);
           this.particles.push({
@@ -899,6 +939,7 @@ export class GameRenderer {
           this.banner = {
             text: ev.name || 'BOSS!',
             sub: ev.sub || '巨型守卫降临',
+            bossKey: ev.bossKey || '',
             x: WORLD_W * 0.5,
             y: 170,
             color: ev.accent || '#facc15',
@@ -937,7 +978,7 @@ export class GameRenderer {
     }
   }
 
-  _spawnBloodSpray(x, y, count, speed) {
+  _spawnBloodSpray(x, y, count, speed, targetArcherId = null) {
     if (!this.settings.blood || this.particles.length > MAX_PARTICLES + 40) return;
     for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -955,7 +996,7 @@ export class GameRenderer {
         maxLife: life,
       });
     }
-    this._recordLimbDecalNear(x, y);
+    this._recordLimbDecalNear(x, y, targetArcherId);
   }
 
   _spawnElectricArc(x, y, radius, count = 2) {
@@ -1003,33 +1044,70 @@ export class GameRenderer {
     }
   }
 
-  _recordLimbDecalNear(wx, wy) {
+  _recordLimbDecalNear(wx, wy, targetArcherId = null) {
     if (!this.lastPlayers || !this.settings.blood) return;
-    let bestP = -1;
-    let bestPart = -1;
-    let bestDist = 42;
-    for (let pi = 0; pi < this.lastPlayers.length; pi++) {
-      const p = this.lastPlayers[pi];
-      if (!p || !p.b) continue;
+    const findBestPart = (p, maxDist) => {
+      if (!p || !p.b) return null;
+      let part = -1;
+      let dist = maxDist;
       for (let bi = 0; bi < p.b.length; bi++) {
         const [bx, by] = p.b[bi];
         const d = Math.hypot(wx - bx, wy - by);
-        if (d < bestDist) {
-          bestDist = d;
-          bestP = pi;
-          bestPart = bi;
+        if (d < dist) {
+          dist = d;
+          part = bi;
+        }
+      }
+      return part >= 0 ? { part, dist } : null;
+    };
+
+    let bestPlayer = null;
+    let bestKey = null;
+    let bestPart = -1;
+    let bestDist = 42;
+
+    if (targetArcherId !== null && targetArcherId !== undefined) {
+      for (let pi = 0; pi < this.lastPlayers.length; pi++) {
+        const p = this.lastPlayers[pi];
+        const key = this._archerKey(p, pi);
+        if (key !== targetArcherId) continue;
+        const found = findBestPart(p, bestDist);
+        if (found) {
+          bestPlayer = p;
+          bestKey = key;
+          bestPart = found.part;
+          bestDist = found.dist;
+        }
+        break;
+      }
+    }
+
+    if (bestPart < 0) {
+      for (let pi = 0; pi < this.lastPlayers.length; pi++) {
+        const p = this.lastPlayers[pi];
+        const found = findBestPart(p, bestDist);
+        if (found) {
+          bestPlayer = p;
+          bestKey = this._archerKey(p, pi);
+          bestPart = found.part;
+          bestDist = found.dist;
         }
       }
     }
-    if (bestP >= 0 && bestPart >= 0) {
-      const [bx, by, ba] = this.lastPlayers[bestP].b[bestPart];
+
+    if (bestPlayer && bestKey !== null && bestPart >= 0) {
+      const [bx, by, ba] = bestPlayer.b[bestPart];
       const dx = wx - bx;
       const dy = wy - by;
       const cos = Math.cos(-ba);
       const sin = Math.sin(-ba);
       const lx = clamp(dx * cos - dy * sin, -9, 9);
       const ly = clamp(dx * sin + dy * cos, -9, 9);
-      const list = this.limbDecals[bestP] || (this.limbDecals[bestP] = []);
+      let list = this.limbDecals.get(bestKey);
+      if (!list) {
+        list = [];
+        this.limbDecals.set(bestKey, list);
+      }
       list.push({ part: bestPart, lx, ly, r: 2.4 + Math.random() * 2.4, color: Math.random() < 0.4 ? '#7f1d1d' : '#b91c1c' });
       if (list.length > MAX_LIMB_DECALS_PER_PLAYER) list.shift();
     }
@@ -1084,12 +1162,15 @@ export class GameRenderer {
       }
     }
 
-    // Update fluttering cloth scarves
+    // Update fluttering cloth scarves and purge obsolete archer effects
+    const seenArcherKeys = new Set();
     if (state && state.p) {
       for (let i = 0; i < state.p.length; i++) {
         const p = state.p[i];
         if (!p || !p.b) continue;
-        this._updateScarf(i, p, safeDt);
+        const key = this._archerKey(p, i);
+        seenArcherKeys.add(key);
+        this._updateScarf(key, p, safeDt);
 
         if (p.al && p.el > 0 && Math.random() < 0.35) {
           const [tx, ty] = p.b[PART_INDEX.torso];
@@ -1124,6 +1205,12 @@ export class GameRenderer {
           });
         }
       }
+    }
+    for (const key of this.scarves.keys()) {
+      if (!seenArcherKeys.has(key)) this.scarves.delete(key);
+    }
+    for (const key of this.limbDecals.keys()) {
+      if (!seenArcherKeys.has(key)) this.limbDecals.delete(key);
     }
 
     // Update particles & blood droplets landing on stone tops
@@ -1210,29 +1297,30 @@ export class GameRenderer {
     }
   }
 
-  _updateScarf(playerIdx, p, dt) {
+  _updateScarf(archerKey, p, dt) {
     const scale = p.sc || 1;
     const [hx, hy, ha] = p.b[PART_INDEX.head];
-    const f = p.f || (playerIdx === 0 ? 1 : -1);
+    const phase = typeof archerKey === 'number' ? archerKey : 0;
+    const f = p.f || (archerKey === 0 ? 1 : -1);
     const anchorX = hx - Math.cos(ha) * f * 12 * scale;
     const anchorY = hy - 2 * scale - Math.sin(ha) * f * 6 * scale;
 
-    let nodes = this.scarves[playerIdx];
+    let nodes = this.scarves.get(archerKey);
     const count = 6;
     const segLen = 7.2 * scale;
     if (!nodes || nodes.length !== count) {
       nodes = Array.from({ length: count }, (_, idx) => ({ x: anchorX - f * idx * segLen, y: anchorY + idx * 1.5 }));
-      this.scarves[playerIdx] = nodes;
+      this.scarves.set(archerKey, nodes);
     }
 
     nodes[0].x = anchorX;
     nodes[0].y = anchorY;
 
-    const windX = -f * (22 + Math.sin(this.time * 4.5 + playerIdx * 2) * 14);
+    const windX = -f * (22 + Math.sin(this.time * 4.5 + phase * 2) * 14);
     for (let i = 1; i < count; i++) {
       const n = nodes[i];
       n.x += windX * dt;
-      n.y += (Math.sin(this.time * 9 + i * 1.15 + playerIdx) * 28 + 18) * dt;
+      n.y += (Math.sin(this.time * 9 + i * 1.15 + phase) * 28 + 18) * dt;
 
       const prev = nodes[i - 1];
       const dx = n.x - prev.x;
@@ -1276,7 +1364,7 @@ export class GameRenderer {
     const shakeY = this.settings.shake && this.shake > 0.2 ? (Math.random() - 0.5) * this.shake : 0;
 
     // Sky & background layers across full viewport
-    this._drawSkyAndAtmosphere(ctx, (this.cam.x - WORLD_W * 0.5) * 0.5);
+    this._drawSkyAndAtmosphere(ctx, (this.cam.x - WORLD_W * 0.5) * 0.5, this._resolveBackdropTheme(state));
 
     // Map fixed logical world with contain scaling (no distortion, no platform clipping)
     ctx.save();
@@ -1342,9 +1430,10 @@ export class GameRenderer {
       if (state.p) {
         for (let i = 0; i < state.p.length; i++) {
           const p = state.p[i];
-          const isBoss = Boolean(p.bo) || (i > 0 && (p.sc || 1) > 1.2);
-          const palette = i === 0 ? PALETTE_P1 : isBoss ? PALETTE_BOSS : PALETTE_P2;
-          this._drawArcher(ctx, p, i, palette);
+          const key = this._archerKey(p, i);
+          const isBoss = Boolean(p.bo) || (key !== 0 && (p.sc || 1) > 1.2);
+          const palette = key === 0 ? PALETTE_P1 : isBoss ? PALETTE_BOSS : PALETTE_P2;
+          this._drawArcher(ctx, p, key, palette);
         }
       }
 
@@ -1420,7 +1509,7 @@ export class GameRenderer {
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.save();
-    this._drawSkyAndAtmosphere(ctx, Math.sin(this.time * 0.2) * 18);
+    this._drawSkyAndAtmosphere(ctx, Math.sin(this.time * 0.2) * 18, 'moon');
 
     // Showcase twin floating stone pillars over abyss in contain world space
     const arena = ARENAS[0];
@@ -1493,24 +1582,58 @@ export class GameRenderer {
     };
   }
 
-  _drawSkyAndAtmosphere(ctx, parallaxX) {
+  _drawSkyAndAtmosphere(ctx, parallaxX, themeKey = 'moon') {
     const { w: viewW, h: viewH, scale, offsetX, offsetY } = this.view;
+    const isEmber = themeKey === 'ember';
     const grad = ctx.createLinearGradient(0, 0, 0, viewH);
-    grad.addColorStop(0, '#1e242c');
-    grad.addColorStop(0.56, '#12171e');
-    grad.addColorStop(1, '#0b0e13');
+    if (isEmber) {
+      grad.addColorStop(0, '#22151a');
+      grad.addColorStop(0.56, '#140f14');
+      grad.addColorStop(1, '#0b090d');
+    } else {
+      grad.addColorStop(0, '#1e242c');
+      grad.addColorStop(0.56, '#12171e');
+      grad.addColorStop(1, '#0b0e13');
+    }
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, viewW, viewH);
 
-    // Ultra-soft cold sky zenith wash
+    const bgImg = this.bgImages && this.bgImages[themeKey];
+    const hasBgImg = Boolean(bgImg && bgImg.complete && bgImg.naturalWidth > 0);
+    if (hasBgImg) {
+      const iw = bgImg.naturalWidth;
+      const ih = bgImg.naturalHeight;
+      const coverScale = Math.max(viewW / iw, viewH / ih) * 1.04;
+      const dw = iw * coverScale;
+      const dh = ih * coverScale;
+      const maxShift = Math.max(0, (dw - viewW) * 0.45);
+      const shiftX = clamp(-parallaxX * 0.025, -maxShift, maxShift);
+      ctx.save();
+      ctx.globalAlpha = isEmber ? 0.62 : 0.56;
+      ctx.drawImage(bgImg, (viewW - dw) * 0.5 + shiftX, (viewH - dh) * 0.5, dw, dh);
+      ctx.restore();
+
+      // Subtle dark readability veil over the combat center
+      const veil = ctx.createRadialGradient(
+        viewW * 0.5, viewH * 0.52, Math.min(viewW, viewH) * 0.08,
+        viewW * 0.5, viewH * 0.52, Math.max(viewW, viewH) * 0.58
+      );
+      veil.addColorStop(0, isEmber ? 'rgba(12, 9, 13, 0.30)' : 'rgba(9, 13, 19, 0.28)');
+      veil.addColorStop(1, isEmber ? 'rgba(12, 9, 13, 0.08)' : 'rgba(9, 13, 19, 0.08)');
+      ctx.fillStyle = veil;
+      ctx.fillRect(0, 0, viewW, viewH);
+    }
+
+    // Ultra-soft zenith wash
     const glow = ctx.createRadialGradient(viewW * 0.5, viewH * 0.15, 24, viewW * 0.5, viewH * 0.25, Math.max(viewW, viewH) * 0.5);
-    glow.addColorStop(0, 'rgba(148, 163, 184, 0.09)');
+    glow.addColorStop(0, isEmber ? 'rgba(249, 115, 22, 0.07)' : 'rgba(148, 163, 184, 0.09)');
     glow.addColorStop(1, 'rgba(15, 23, 42, 0)');
     ctx.fillStyle = glow;
     ctx.fillRect(0, 0, viewW, viewH);
 
     // 3 ultra-low-contrast distant floating stone pillar silhouette layers in world scale
     ctx.save();
+    if (hasBgImg) ctx.globalAlpha = 0.32;
     ctx.translate(offsetX, offsetY);
     ctx.scale(scale, scale);
     for (const layer of this.pillarLayers) {
@@ -1532,7 +1655,9 @@ export class GameRenderer {
     // Subtle drifting dust motes across entire viewport
     for (const m of this.dust) {
       const pulse = 0.7 + Math.sin(this.time * 1.8 + m.phase) * 0.3;
-      ctx.fillStyle = `rgba(203, 213, 225, ${m.a * pulse})`;
+      ctx.fillStyle = isEmber
+        ? `rgba(251, 191, 136, ${m.a * pulse})`
+        : `rgba(203, 213, 225, ${m.a * pulse})`;
       ctx.beginPath();
       ctx.arc(m.nx * viewW, m.ny * viewH, m.r, 0, Math.PI * 2);
       ctx.fill();
@@ -1750,7 +1875,7 @@ export class GameRenderer {
     ctx.restore();
   }
 
-  _drawArcher(ctx, p, playerIdx, palette) {
+  _drawArcher(ctx, p, archerKey, palette) {
     if (!p || !p.b) return;
     const b = p.b;
     const scale = p.sc || 1;
@@ -1817,7 +1942,7 @@ export class GameRenderer {
 
     // Blast Cloak behind torso (3-segment swaying geometric dark slate short cape)
     if (hasCloak) {
-      this._drawCloak(ctx, tx, ty, ta, scale, p.f || 1, playerIdx);
+      this._drawCloak(ctx, tx, ty, ta, scale, p.f || 1, typeof archerKey === 'number' ? archerKey : 0);
     }
 
     // Back limbs + equipment
@@ -1864,7 +1989,7 @@ export class GameRenderer {
     const headR = 14.5 * scale;
 
     // Fluttering cloth scarf ribbon behind head
-    this._drawScarfRibbon(ctx, playerIdx, palette, scale);
+    this._drawScarfRibbon(ctx, archerKey, palette, scale);
 
     ctx.save();
     ctx.translate(hx, hy);
@@ -1933,8 +2058,9 @@ export class GameRenderer {
     ctx.restore();
 
     // Persistent limb blood decals on white ragdoll
-    if (this.settings.blood && this.limbDecals[playerIdx]) {
-      for (const dec of this.limbDecals[playerIdx]) {
+    const decals = this.limbDecals.get(archerKey);
+    if (this.settings.blood && decals) {
+      for (const dec of decals) {
         const part = b[dec.part];
         if (!part) continue;
         const [bx, by, ba] = part;
@@ -2219,8 +2345,8 @@ export class GameRenderer {
     ctx.restore();
   }
 
-  _drawScarfRibbon(ctx, playerIdx, palette, scale) {
-    const nodes = this.scarves[playerIdx];
+  _drawScarfRibbon(ctx, archerKey, palette, scale) {
+    const nodes = this.scarves.get(archerKey);
     if (!nodes || nodes.length < 2) return;
 
     ctx.save();
@@ -3092,8 +3218,43 @@ export class GameRenderer {
       const pop = 1 + (1 - Math.min(1, a * 2)) * 0.14;
       ctx.globalAlpha = Math.min(1, a * 1.45);
       ctx.save();
-      ctx.translate(this.banner.x, this.banner.y);
+      let bannerY = this.banner.y;
+      if (this.banner.bossKey) {
+        // Keep the entrance title below the DOM health bar even during camera shake.
+        const hud = document.getElementById('bossHudBar');
+        if (hud && !hud.classList.contains('hidden')) {
+          const bottom = hud.getBoundingClientRect().bottom - this.canvas.getBoundingClientRect().top;
+          const transform = ctx.getTransform();
+          bannerY = Math.max(bannerY, ((bottom + 6) * this.view.dpr - transform.f) / transform.d + 34 * pop);
+        }
+      }
+      ctx.translate(this.banner.x, bannerY);
       ctx.scale(pop, pop);
+      const bossAvatar = this.banner.bossKey && this.bossAvatars && this.bossAvatars[this.banner.bossKey];
+      if (bossAvatar && bossAvatar.complete && bossAvatar.naturalWidth > 0) {
+        const cy = -2;
+        const r = 28;
+        ctx.save();
+        ctx.translate(-146, 0);
+        ctx.fillStyle = '#0f141b';
+        ctx.beginPath();
+        ctx.arc(0, cy, r + 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(0, cy, r, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.drawImage(bossAvatar, -r, cy - r, r * 2, r * 2);
+        ctx.restore();
+        ctx.strokeStyle = this.banner.color || '#fde047';
+        ctx.lineWidth = 3;
+        ctx.shadowColor = this.banner.color || '#fde047';
+        ctx.shadowBlur = 14;
+        ctx.beginPath();
+        ctx.arc(0, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.font = '900 32px -apple-system, "Segoe UI", sans-serif';
       ctx.strokeStyle = '#070a0e';
       ctx.lineWidth = 7;

@@ -6,6 +6,8 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { NetworkManager } from '../games/ragdoll-archers/network.js';
 import { PhysicsWorld } from '../games/ragdoll-archers/physics.js';
+import { GameRenderer } from '../games/ragdoll-archers/renderer.js';
+import { SoundFX } from '../games/ragdoll-archers/audio.js';
 import { ARENAS, WORLD_W } from '../games/ragdoll-archers/arrows.js';
 
 const require = createRequire(import.meta.url);
@@ -413,4 +415,185 @@ test('snapshot bc reports attached balloons while preserving bo boss flag', () =
   const snapP0 = pvp.getSnapshot([]).p[0];
   assert.equal(snapP0.bo, 0);
   assert.equal(snapP0.bc, 1);
+});
+
+test('broken tower shield removes attached arrows and prevents sticking on the breaking hit', () => {
+  const w = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+  w.jumpToWave(10);
+  const p0 = w.archers[0];
+  const boss = w.archers.find((a) => a.isBoss);
+  const oldShieldBody = boss.shieldBody;
+  assert.ok(oldShieldBody);
+
+  // Stick TNT and chainsaw arrows onto the tower shield, and a default arrow onto boss torso
+  w._spawnArrow(p0, oldShieldBody.position.x - 16, oldShieldBody.position.y - 8, 0, 14, 'tnt', false, { draw: 1, baseDamage: 8 });
+  w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], oldShieldBody);
+  w._spawnArrow(p0, oldShieldBody.position.x - 16, oldShieldBody.position.y + 8, 0, 14, 'chainsaw', false, { draw: 1, baseDamage: 12 });
+  w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], oldShieldBody);
+  w._stickArrow({ id: 9001, type: 'default', ownerId: 0, visualScale: 1 }, boss.parts.torso, boss.parts.torso.position.x, boss.parts.torso.position.y, 0, boss.id, 'torso');
+
+  assert.equal(w.stuckArrows.filter((s) => s.targetPart === 'tower_shield').length, 2);
+
+  // Break the shield and verify shield arrows are purged while torso arrow remains
+  w._damageBossShield(boss, 999, oldShieldBody.position.x, oldShieldBody.position.y);
+  assert.equal(boss.shieldBody, null);
+  assert.equal(boss.shieldHp, 0);
+  assert.equal(w.stuckArrows.filter((s) => s.targetBody === oldShieldBody || s.targetPart === 'tower_shield').length, 0);
+  assert.equal(w.stuckArrows.filter((s) => s.id === 9001 && s.targetPart === 'torso').length, 1);
+
+  // Step past TNT fuse to confirm no phantom explosion occurs
+  let sawExplode = false;
+  for (let i = 0; i < 120; i++) {
+    w.step(false);
+    if (w.drainEvents().some((e) => e.e === 'explode')) sawExplode = true;
+  }
+  assert.equal(sawExplode, false);
+
+  // Breaking hit itself with a stick-heavy arrow (chainsaw) must not leave a stuck shield arrow
+  w.jumpToWave(10);
+  const boss2 = w.archers.find((a) => a.isBoss);
+  boss2.shieldHp = 10;
+  w._spawnArrow(w.archers[0], boss2.shieldBody.position.x - 16, boss2.shieldBody.position.y, 0, 14, 'chainsaw', false, { draw: 1, baseDamage: 12 });
+  w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], boss2.shieldBody);
+  assert.equal(boss2.shieldBody, null);
+  assert.equal(boss2.shieldHp, 0);
+  assert.equal(w.stuckArrows.filter((s) => s.targetPart === 'tower_shield').length, 0);
+});
+
+test('renderer tracks scarves and limb decals by stable archer ID and cleans up removed archers', () => {
+  const canvasStub = {
+    width: 1280,
+    height: 720,
+    getContext: () => ({}),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+  };
+  const makeArcherSnap = (id, x, y) => ({
+    id,
+    al: 1,
+    sc: 1,
+    f: -1,
+    b: Array.from({ length: 10 }, () => [x, y, 0]),
+  });
+
+  const renderer = new GameRenderer(canvasStub);
+  const snap1 = {
+    md: 'solo',
+    ai: 0,
+    ar: [],
+    p: [
+      makeArcherSnap(0, 220, 420),
+      makeArcherSnap(10, 760, 420),
+      makeArcherSnap(11, 980, 420),
+    ],
+  };
+  renderer.update(1 / 60, snap1);
+  assert.equal(renderer.scarves.has(0), true);
+  assert.equal(renderer.scarves.has(10), true);
+  assert.equal(renderer.scarves.has(11), true);
+
+  renderer.applyEvents([
+    { e: 'hit', p: 10, x: 760, y: 420, dmg: 20 },
+    { e: 'hit', p: 11, x: 980, y: 420, dmg: 20 },
+  ]);
+  assert.equal(renderer.limbDecals.has(10), true);
+  assert.equal(renderer.limbDecals.has(11), true);
+
+  const scarf11 = renderer.scarves.get(11);
+  const decals11 = renderer.limbDecals.get(11);
+
+  // Remove archer 10, shift archer 11 from index 2 -> 1, add new archer 12 at index 2
+  const snap2 = {
+    md: 'solo',
+    ai: 0,
+    ar: [],
+    p: [
+      makeArcherSnap(0, 220, 420),
+      makeArcherSnap(11, 980, 420),
+      makeArcherSnap(12, 840, 420),
+    ],
+  };
+  renderer.update(1 / 60, snap2);
+  assert.equal(renderer.scarves.has(10), false);
+  assert.equal(renderer.limbDecals.has(10), false);
+  assert.equal(renderer.scarves.get(11), scarf11);
+  assert.equal(renderer.limbDecals.get(11), decals11);
+  assert.equal(renderer.scarves.has(12), true);
+  assert.equal(renderer.limbDecals.has(12), false);
+});
+
+test('SoundFX.unlock resumes both suspended and interrupted AudioContext states', async () => {
+  const prevAudioContext = globalThis.window.AudioContext;
+  const prevWebkitAudioContext = globalThis.window.webkitAudioContext;
+  let resumeCalls = 0;
+  let nextResumeBehavior = 'resolve';
+
+  class FakeAudioContext {
+    constructor() {
+      this.state = 'suspended';
+      this.sampleRate = 48000;
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    createDynamicsCompressor() {
+      const param = { setValueAtTime() {} };
+      return {
+        threshold: param, knee: param, ratio: param, attack: param, release: param,
+        connect(dest) { return dest; },
+      };
+    }
+    createGain() {
+      return {
+        gain: { setValueAtTime() {}, cancelScheduledValues() {} },
+        connect(dest) { return dest; },
+      };
+    }
+    createBuffer(channels, length) {
+      const buf = new Float32Array(length);
+      return { getChannelData: () => buf };
+    }
+    resume() {
+      resumeCalls += 1;
+      if (nextResumeBehavior === 'reject') {
+        return Promise.reject(new Error('blocked'));
+      }
+      this.state = 'running';
+      return Promise.resolve();
+    }
+  }
+
+  globalThis.window.AudioContext = FakeAudioContext;
+  globalThis.window.webkitAudioContext = undefined;
+  try {
+    const sfx = new SoundFX();
+    sfx.unlock();
+    assert.equal(resumeCalls, 1);
+    assert.equal(sfx.ctx.state, 'running');
+
+    // Already running: should not call resume again
+    sfx.unlock();
+    assert.equal(resumeCalls, 1);
+
+    // Interrupted state: resumes back to running
+    sfx.ctx.state = 'interrupted';
+    sfx.unlock();
+    assert.equal(resumeCalls, 2);
+    assert.equal(sfx.ctx.state, 'running');
+
+    // Rejected resume on interrupted state: swallowed cleanly
+    sfx.ctx.state = 'interrupted';
+    nextResumeBehavior = 'reject';
+    assert.doesNotThrow(() => sfx.unlock());
+    assert.equal(resumeCalls, 3);
+    await Promise.resolve();
+
+    // Disabled SFX: does not attempt resume
+    sfx.setEnabled(false);
+    sfx.ctx.state = 'interrupted';
+    nextResumeBehavior = 'resolve';
+    sfx.unlock();
+    assert.equal(resumeCalls, 3);
+  } finally {
+    globalThis.window.AudioContext = prevAudioContext;
+    globalThis.window.webkitAudioContext = prevWebkitAudioContext;
+  }
 });

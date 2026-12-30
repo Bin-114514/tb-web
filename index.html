@@ -4,6 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b1018" />
+  <meta name="description" content="Ragdoll Archers 物理射箭对决：拉弓瞄准、12种特种箭矢、单人无尽Boss战与双人在线BO5对战。" />
+  <meta property="og:title" content="Ragdoll Archers · 物理射箭对决 | tbfun.club" />
+  <meta property="og:image" content="./assets/og-cover.jpg" />
+  <link rel="icon" type="image/png" href="./assets/favicon.png" />
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
   <title>Ragdoll Archers · 物理射箭对决 | tbfun.club</title>
   <style>
     * { box-sizing: border-box; }
@@ -38,6 +43,11 @@
       letter-spacing: -0.02em;
     }
 
+    .brand-icon {
+      border-radius: 7px;
+      display: block;
+    }
+
     main {
       flex: 1;
       display: grid;
@@ -55,7 +65,20 @@
     }
 
     .hero:focus-visible { outline: 2px solid #61ceff; outline-offset: 6px; }
-    .art { width: 100%; display: block; }
+    .art-frame {
+      width: 100%;
+      border-radius: 16px;
+      overflow: hidden;
+      background: #0b1018;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+      -webkit-mask-image: radial-gradient(ellipse 96% 94% at 50% 50%, #000 74%, transparent 100%);
+      mask-image: radial-gradient(ellipse 96% 94% at 50% 50%, #000 74%, transparent 100%);
+    }
+    .art {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
     .copy { position: relative; }
     h1 {
       font-size: clamp(32px, 4.6vw, 58px);
@@ -104,7 +127,7 @@
         text-align: center;
         gap: clamp(16px, 4svh, 40px);
       }
-      .art { grid-row: 1; max-width: min(540px, 55svh); margin: auto; }
+      .art-frame { grid-row: 1; max-width: min(540px, 55svh); margin: auto; }
       h1 { font-size: clamp(30px, 9vw, 48px); }
       h1 span { margin-top: 8px; }
       .description { margin-top: 18px; font-size: 15px; }
@@ -114,7 +137,7 @@
 
     @media (orientation: portrait) and (max-height: 650px) {
       main { padding: 10px 0; }
-      .art { max-width: 48svh; }
+      .art-frame { max-width: 48svh; }
       .description { display: none; }
       .modes, .cta { margin-top: 14px; }
       .wrap { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
@@ -130,7 +153,7 @@
       header { font-size: 15px; }
       main { padding: 6px 0 3svh; }
       .hero { grid-template-columns: 46% 54%; gap: 0; text-align: left; }
-      .art { grid-row: auto; max-width: 115svh; justify-self: center; }
+      .art-frame { grid-row: auto; max-width: 115svh; justify-self: center; }
       h1 { font-size: clamp(21px, 4.8vw, 40px); }
       h1 span { margin-top: 6px; font-size: max(15px, 0.5em); }
       .description, .hint { display: none; }
@@ -142,9 +165,7 @@
 <body>
   <div class="wrap">
     <header>
-      <svg width="26" height="26" viewBox="0 0 26 26" fill="none" aria-hidden="true">
-        <path d="M4 22 19 7M12 5l11-2-2 11-4-5zM8 18H3l4-4h5v5l-4 4z" stroke="#57c7ff" stroke-width="2" stroke-linejoin="round" fill="#57c7ff"/>
-      </svg>
+      <img class="brand-icon" src="./assets/favicon.png" width="26" height="26" alt="" aria-hidden="true" />
       tbfun.club
     </header>
     <main>
@@ -160,90 +181,9 @@
           </span>
           <p class="hint">手机建议横屏游玩</p>
         </div>
-        <svg class="art" viewBox="0 0 420 270" fill="none" aria-hidden="true">
-          <defs>
-            <radialGradient id="sky">
-              <stop stop-color="#22384e"/>
-              <stop offset="1" stop-color="#0b1018"/>
-            </radialGradient>
-            <linearGradient id="stoneTop" x1="0" y1="0" x2="0" y2="1">
-              <stop stop-color="#64748b"/>
-              <stop offset="1" stop-color="#2b3440"/>
-            </linearGradient>
-          </defs>
-          <ellipse cx="210" cy="135" rx="210" ry="135" fill="url(#sky)"/>
-          <path d="M30 195 92 152 124 173 167 131 190 147 233 108 306 170 335 150 390 195V225H30Z" fill="#111c2a"/>
-          <path d="M20 190 95 203 166 165 228 194 284 160 400 204V230H20Z" fill="#0b1018"/>
-          <path d="M88 65h2m51-32h1m144 19h2m66 21h1m-190 42h1m87-90h1m-3 115h2M48 92h1" stroke="#96bcd5" stroke-linecap="round" opacity=".65"/>
-          <!-- Floating Left Stone Slab -->
-          <polygon points="36,196 146,196 130,236 86,246 48,228" fill="#151b23" />
-          <rect x="34" y="182" width="114" height="20" rx="4" fill="url(#stoneTop)" stroke="#0f141b" stroke-width="2" />
-          <line x1="40" y1="184" x2="142" y2="184" stroke="#cbd5e1" stroke-opacity="0.4" stroke-width="2" />
-          <!-- Floating Right Stone Slab -->
-          <polygon points="274,186 384,186 368,228 326,238 288,222" fill="#151b23" />
-          <rect x="272" y="172" width="114" height="20" rx="4" fill="url(#stoneTop)" stroke="#0f141b" stroke-width="2" />
-          <line x1="278" y1="174" x2="380" y2="174" stroke="#cbd5e1" stroke-opacity="0.4" stroke-width="2" />
-          <!-- Floating Gold Apple -->
-          <circle cx="210" cy="64" r="18" fill="#facc15" fill-opacity="0.18" />
-          <circle cx="210" cy="64" r="10.5" fill="#facc15" stroke="#0f141b" stroke-width="1.5" />
-          <path d="M210 53 C214 47 219 46 221 48 C218 52 214 54 210 53Z" fill="#4ade80" />
-          <!-- Trajectory Dots -->
-          <path d="M126 122 Q208 62 292 110" stroke="#38bdf8" stroke-opacity="0.5" stroke-width="2" stroke-dasharray="3 7" stroke-linecap="round" />
-          <!-- P1 White Capsule Ragdoll (Blue Scarf + Steel Helmet) -->
-          <g>
-            <!-- Scarf -->
-            <path d="M82 114 Q68 118 56 112 Q46 110 38 116" stroke="#38bdf8" stroke-width="4.5" stroke-linecap="round" />
-            <!-- Limbs -->
-            <g stroke-linecap="round" stroke-linejoin="round">
-              <line x1="92" y1="126" x2="90" y2="154" stroke="#1e293b" stroke-width="15" />
-              <line x1="92" y1="126" x2="90" y2="154" stroke="#f1f5f9" stroke-width="10" />
-              <line x1="90" y1="154" x2="78" y2="180" stroke="#1e293b" stroke-width="11" />
-              <line x1="90" y1="154" x2="78" y2="180" stroke="#cbd5e1" stroke-width="7" />
-              <line x1="90" y1="154" x2="104" y2="180" stroke="#1e293b" stroke-width="11" />
-              <line x1="90" y1="154" x2="104" y2="180" stroke="#f1f5f9" stroke-width="7" />
-              <line x1="92" y1="128" x2="114" y2="122" stroke="#1e293b" stroke-width="10" />
-              <line x1="92" y1="128" x2="114" y2="122" stroke="#f1f5f9" stroke-width="6" />
-            </g>
-            <!-- Head -->
-            <circle cx="92" cy="112" r="11" fill="#f1f5f9" stroke="#1e293b" stroke-width="2.5" />
-            <rect x="81" y="106" width="22" height="4" fill="#38bdf8" />
-            <circle cx="96" cy="113" r="1.8" fill="#0f172a" />
-            <!-- Helmet -->
-            <path d="M80 110 A12 12 0 0 1 104 110 Z" fill="#94a3b8" stroke="#0f172a" stroke-width="1.8" />
-            <!-- Bow -->
-            <path d="M114 98 Q130 118 111 138" stroke="#e2e8f0" stroke-width="3" fill="none" stroke-linecap="round" />
-            <line x1="114" y1="98" x2="98" y2="120" stroke="#cbd5e1" stroke-width="1.4" />
-            <line x1="111" y1="138" x2="98" y2="120" stroke="#cbd5e1" stroke-width="1.4" />
-          </g>
-          <!-- P2 White Capsule Ragdoll (Red Scarf + Steel Helmet) -->
-          <g>
-            <path d="M338 104 Q352 108 364 102 Q374 100 382 106" stroke="#f87171" stroke-width="4.5" stroke-linecap="round" />
-            <g stroke-linecap="round" stroke-linejoin="round">
-              <line x1="328" y1="116" x2="330" y2="144" stroke="#1e293b" stroke-width="15" />
-              <line x1="328" y1="116" x2="330" y2="144" stroke="#f1f5f9" stroke-width="10" />
-              <line x1="330" y1="144" x2="318" y2="170" stroke="#1e293b" stroke-width="11" />
-              <line x1="330" y1="144" x2="318" y2="170" stroke="#cbd5e1" stroke-width="7" />
-              <line x1="330" y1="144" x2="342" y2="170" stroke="#1e293b" stroke-width="11" />
-              <line x1="330" y1="144" x2="342" y2="170" stroke="#f1f5f9" stroke-width="7" />
-              <line x1="328" y1="118" x2="306" y2="112" stroke="#1e293b" stroke-width="10" />
-              <line x1="328" y1="118" x2="306" y2="112" stroke="#f1f5f9" stroke-width="6" />
-            </g>
-            <circle cx="328" cy="102" r="11" fill="#f1f5f9" stroke="#1e293b" stroke-width="2.5" />
-            <rect x="317" y="96" width="22" height="4" fill="#f87171" />
-            <circle cx="324" cy="103" r="1.8" fill="#0f172a" />
-            <path d="M316 100 A12 12 0 0 1 340 100 Z" fill="#94a3b8" stroke="#0f172a" stroke-width="1.8" />
-            <path d="M306 88 Q290 108 309 128" stroke="#e2e8f0" stroke-width="3" fill="none" stroke-linecap="round" />
-            <line x1="306" y1="88" x2="322" y2="110" stroke="#cbd5e1" stroke-width="1.4" />
-            <line x1="309" y1="128" x2="322" y2="110" stroke="#cbd5e1" stroke-width="1.4" />
-          </g>
-          <!-- Flying Balloon / Electro Highlight Arrow -->
-          <g transform="translate(212 104) rotate(-10)">
-            <line x1="-22" y1="0" x2="18" y2="0" stroke="#e0f2fe" stroke-width="2.6" stroke-linecap="round" />
-            <polygon points="24,0 13,-4.5 15,0 13,4.5" fill="#38bdf8" />
-            <line x1="-20" y1="0" x2="-27" y2="-4.5" stroke="#38bdf8" stroke-width="2" />
-            <line x1="-20" y1="0" x2="-27" y2="4.5" stroke="#38bdf8" stroke-width="2" />
-          </g>
-        </svg>
+        <div class="art-frame">
+          <img class="art" src="./assets/hero-archers.webp" width="1200" height="675" alt="Ragdoll Archers 浮空石台物理射箭对决插画" decoding="async" fetchpriority="high" />
+        </div>
       </a>
     </main>
   </div>

@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#0b0e13" />
+  <link rel="icon" type="image/png" href="../../assets/favicon.png" />
+  <link rel="apple-touch-icon" href="../../assets/apple-touch-icon.png" />
   <title>Ragdoll Archers · 物理射箭对决</title>
   <link rel="stylesheet" href="./style.css" />
   <script src="./vendor/matter.min.js" defer></script>
@@ -38,15 +40,18 @@
           <span class="solo-mode-tag hidden" id="soloModeTag">宝宝模式</span>
         </div>
         <div class="boss-hud-bar hidden" id="bossHudBar" aria-label="Boss 血量">
-          <div class="boss-hud-head">
-            <span class="boss-hud-name" id="bossHudName">巨像重弓王</span>
-            <span class="boss-hud-hp-text" id="bossHudHpText">290 / 290</span>
-          </div>
-          <div class="boss-hud-track">
-            <div class="boss-hud-fill" id="bossHudHpFill" style="width:100%"></div>
-          </div>
-          <div class="boss-hud-shield-track hidden" id="bossHudShieldWrap">
-            <div class="boss-hud-shield-fill" id="bossHudShieldFill" style="width:100%"></div>
+          <img class="boss-hud-avatar hidden" id="bossHudAvatar" alt="" width="40" height="40" />
+          <div class="boss-hud-content">
+            <div class="boss-hud-head">
+              <span class="boss-hud-name" id="bossHudName">巨像重弓王</span>
+              <span class="boss-hud-hp-text" id="bossHudHpText">290 / 290</span>
+            </div>
+            <div class="boss-hud-track">
+              <div class="boss-hud-fill" id="bossHudHpFill" style="width:100%"></div>
+            </div>
+            <div class="boss-hud-shield-track hidden" id="bossHudShieldWrap">
+              <div class="boss-hud-shield-fill" id="bossHudShieldFill" style="width:100%"></div>
+            </div>
           </div>
         </div>
       </div>
