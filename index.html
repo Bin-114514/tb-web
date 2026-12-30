@@ -1,330 +1,180 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b0e13" />
-  <title>tbwebsite · 个人站点与网页小游戏</title>
+  <meta name="theme-color" content="#0b1018" />
+  <title>Ragdoll Archers · 物理射箭对决 | tbfun.club</title>
   <style>
-    :root {
-      color-scheme: dark;
-      --bg: #0b0e13;
-      --panel: #12171e;
-      --panel-hover: #1a212b;
-      --border: rgba(148, 163, 184, 0.2);
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --blue: #38bdf8;
-      --red: #f87171;
-      --gold: #facc15;
-    }
-
     * { box-sizing: border-box; }
 
-    html, body {
+    body {
       margin: 0;
-      min-height: 100vh;
-      min-height: 100dvh;
-      overflow-x: hidden;
-      -webkit-tap-highlight-color: transparent;
+      color-scheme: dark;
+      background: #0b1018;
+      color: #f3f6fb;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background:
-        radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.12), transparent 36%),
-        radial-gradient(circle at 84% 20%, rgba(248, 113, 113, 0.09), transparent 34%),
-        linear-gradient(180deg, #161c24 0%, #0b0e13 100%);
-      color: var(--text);
     }
 
     .wrap {
-      width: min(1040px, 100%);
-      margin: 0 auto;
-      padding:
-        max(40px, calc(env(safe-area-inset-top) + 20px))
-        max(16px, calc(env(safe-area-inset-right) + 16px))
-        max(64px, calc(env(safe-area-inset-bottom) + 28px))
-        max(16px, calc(env(safe-area-inset-left) + 16px));
+      max-width: 1200px;
+      min-height: 100vh;
+      min-height: 100svh;
+      margin: auto;
+      padding: max(32px, env(safe-area-inset-top))
+               max(5%, env(safe-area-inset-right))
+               max(32px, env(safe-area-inset-bottom))
+               max(5%, env(safe-area-inset-left));
+      display: flex;
+      flex-direction: column;
     }
 
     header {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px 16px;
-      margin-bottom: 44px;
-    }
-
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 12px;
-      font-weight: 700;
+      gap: 10px;
       font-size: 18px;
-      letter-spacing: 0.02em;
-    }
-
-    .brand-dot {
-      width: 12px;
-      height: 12px;
-      border-radius: 50%;
-      background: linear-gradient(135deg, var(--blue), var(--gold));
-      box-shadow: 0 0 18px rgba(56, 189, 248, 0.55);
-    }
-
-    .status {
-      font-size: 13px;
-      color: var(--muted);
-      padding: 6px 12px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: rgba(18, 23, 30, 0.78);
-    }
-
-    .intro {
-      margin-bottom: 28px;
-    }
-
-    .intro h1 {
-      margin: 0 0 10px;
-      font-size: clamp(28px, 4.4vw, 44px);
-      line-height: 1.15;
+      font-weight: 700;
       letter-spacing: -0.02em;
     }
 
-    .intro p {
-      margin: 0;
-      max-width: 620px;
-      color: var(--muted);
-      font-size: 16px;
-      line-height: 1.65;
-    }
-
-    .hero-card {
+    main {
+      flex: 1;
       display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr);
-      gap: 28px;
       align-items: center;
-      text-decoration: none;
+      padding: 40px 0 9vh;
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: 45% 55%;
+      align-items: center;
       color: inherit;
-      padding: 28px;
-      border-radius: 24px;
-      border: 1px solid rgba(148, 163, 184, 0.24);
-      background: linear-gradient(145deg, rgba(22, 28, 36, 0.94), rgba(14, 18, 24, 0.9));
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.56);
-      transition: transform 180ms ease, border-color 180ms ease, background 180ms ease;
+      text-decoration: none;
+      border-radius: 12px;
     }
 
-    .hero-card > * {
-      min-width: 0;
+    .hero:focus-visible { outline: 2px solid #61ceff; outline-offset: 6px; }
+    .art { width: 100%; display: block; }
+    .copy { position: relative; }
+    h1 {
+      font-size: clamp(32px, 4.6vw, 58px);
+      line-height: 1.12;
+      letter-spacing: -0.05em;
+      margin: 0;
     }
 
-    @media (hover: hover) {
-      .hero-card:hover {
-        transform: translateY(-3px);
-        border-color: rgba(56, 189, 248, 0.55);
-        background: linear-gradient(145deg, rgba(26, 33, 43, 0.96), rgba(16, 21, 28, 0.92));
-      }
+    h1 span {
+      display: block;
+      font-size: 0.5em;
+      margin-top: 12px;
+      letter-spacing: 0.05em;
     }
 
-    .hero-card:active {
-      transform: scale(0.99);
-      border-color: rgba(56, 189, 248, 0.55);
-    }
-
-    .eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 12px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: var(--blue);
-      margin-bottom: 12px;
-    }
-
-    .hero-card h2 {
-      margin: 0 0 12px;
-      font-size: clamp(22px, 3vw, 34px);
-      line-height: 1.2;
-      overflow-wrap: break-word;
-    }
-
-    .hero-card p {
-      margin: 0 0 18px;
-      color: #cbd5e1;
-      font-size: 15px;
-      line-height: 1.7;
-      overflow-wrap: break-word;
-    }
-
-    .tags {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 22px;
-    }
-
-    .tag {
-      font-size: 12px;
-      color: #e2e8f0;
-      padding: 5px 11px;
-      border-radius: 999px;
-      background: rgba(30, 36, 44, 0.92);
-      border: 1px solid var(--border);
-    }
+    p { margin: 0; line-height: 1.6; }
+    .description { margin-top: 24px; color: #d0d9e5; }
+    .modes { margin-top: 6px; color: #9caec4; font-size: 14px; }
+    .hint { display: none; }
 
     .cta {
+      margin-top: 30px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-height: 44px;
-      gap: 8px;
-      padding: 12px 22px;
+      gap: 22px;
+      min-height: 50px;
+      padding: 0 30px;
       border-radius: 12px;
-      background: linear-gradient(135deg, #0284c7, #38bdf8);
-      color: #04101c;
+      color: #041521;
+      background: #57c7ff;
       font-weight: 700;
-      font-size: 15px;
-      box-shadow: 0 10px 24px rgba(14, 165, 233, 0.28);
     }
 
-    .art {
-      width: 100%;
-      aspect-ratio: 16 / 10;
-      border-radius: 18px;
-      overflow: hidden;
-      border: 1px solid rgba(148, 163, 184, 0.22);
-      background: linear-gradient(180deg, #1e242c 0%, #12171e 60%, #0b0e13 100%);
-      display: grid;
-      place-items: center;
+    @media (hover: hover) {
+      .hero:hover .cta { background: #82d6ff; }
     }
+    .hero:active .cta { background: #39b6ef; }
 
-    .art svg {
-      width: 100%;
-      height: 100%;
-      display: block;
-    }
-
-    footer {
-      margin-top: 32px;
-      color: var(--muted);
-      font-size: 13px;
-      display: flex;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-
-    @media (max-width: 780px) {
-      .wrap {
-        padding-top: max(24px, calc(env(safe-area-inset-top) + 14px));
-      }
-      header { margin-bottom: 24px; }
-      .hero-card {
+    @media (orientation: portrait) {
+      .wrap { padding-top: max(20px, env(safe-area-inset-top)); }
+      header { font-size: 16px; }
+      main { padding: 16px 0 5svh; }
+      .hero {
         grid-template-columns: 1fr;
-        padding: 20px;
-        gap: 20px;
+        text-align: center;
+        gap: clamp(16px, 4svh, 40px);
       }
+      .art { grid-row: 1; max-width: min(540px, 55svh); margin: auto; }
+      h1 { font-size: clamp(30px, 9vw, 48px); }
+      h1 span { margin-top: 8px; }
+      .description { margin-top: 18px; font-size: 15px; }
+      .cta { width: min(100%, 380px); margin-top: 24px; gap: 12px; }
+      .hint { display: block; margin-top: 12px; font-size: 13px; color: #9caec4; }
     }
 
-    @media (max-width: 600px) {
-      .wrap {
-        padding:
-          max(18px, calc(env(safe-area-inset-top) + 12px))
-          max(14px, calc(env(safe-area-inset-right) + 14px))
-          max(28px, calc(env(safe-area-inset-bottom) + 18px))
-          max(14px, calc(env(safe-area-inset-left) + 14px));
-      }
-      header { margin-bottom: 20px; }
-      .brand { font-size: 16px; }
-      .status { font-size: 11px; padding: 5px 10px; }
-      .intro { margin-bottom: 20px; }
-      .intro h1 { font-size: 26px; }
-      .intro p { font-size: 14px; line-height: 1.55; }
-      .hero-card { padding: 16px; border-radius: 18px; gap: 16px; }
-      .hero-card h2 { font-size: 20px; margin-bottom: 8px; }
-      .hero-card p { font-size: 13.5px; line-height: 1.6; margin-bottom: 14px; }
-      .tags { gap: 6px; margin-bottom: 16px; }
-      .tag { font-size: 11px; padding: 4px 9px; }
-      .cta { width: 100%; }
-      footer { margin-top: 22px; font-size: 12px; gap: 6px; }
+    @media (orientation: portrait) and (max-height: 650px) {
+      main { padding: 10px 0; }
+      .art { max-width: 48svh; }
+      .description { display: none; }
+      .modes, .cta { margin-top: 14px; }
+      .wrap { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
     }
 
-    @media (max-height: 520px) and (orientation: landscape) {
+    @media (orientation: landscape) and (max-height: 560px), (orientation: landscape) and (max-width: 760px) {
       .wrap {
-        padding:
-          max(12px, calc(env(safe-area-inset-top) + 8px))
-          max(16px, calc(env(safe-area-inset-right) + 16px))
-          max(18px, calc(env(safe-area-inset-bottom) + 10px))
-          max(16px, calc(env(safe-area-inset-left) + 16px));
+        padding: max(10px, env(safe-area-inset-top))
+                 max(4%, calc(env(safe-area-inset-right) + 8px))
+                 max(10px, env(safe-area-inset-bottom))
+                 max(4%, calc(env(safe-area-inset-left) + 8px));
       }
-      header { margin-bottom: 12px; }
-      .intro { margin-bottom: 12px; }
-      .intro h1 { font-size: 24px; margin-bottom: 4px; }
-      .intro p { font-size: 13px; line-height: 1.4; }
-      .hero-card {
-        grid-template-columns: minmax(0, 1.2fr) minmax(220px, 0.8fr);
-        padding: 16px;
-        gap: 16px;
-        border-radius: 16px;
-      }
-      .eyebrow { margin-bottom: 6px; font-size: 11px; }
-      .hero-card h2 { font-size: 20px; margin-bottom: 6px; }
-      .hero-card p { font-size: 12.5px; line-height: 1.45; margin-bottom: 10px; }
-      .tags { gap: 5px; margin-bottom: 12px; }
-      .tag { font-size: 11px; padding: 3px 8px; }
-      .cta { padding: 9px 18px; min-height: 40px; font-size: 14px; }
-      footer { margin-top: 14px; font-size: 11px; }
+      header { font-size: 15px; }
+      main { padding: 6px 0 3svh; }
+      .hero { grid-template-columns: 46% 54%; gap: 0; text-align: left; }
+      .art { grid-row: auto; max-width: 115svh; justify-self: center; }
+      h1 { font-size: clamp(21px, 4.8vw, 40px); }
+      h1 span { margin-top: 6px; font-size: max(15px, 0.5em); }
+      .description, .hint { display: none; }
+      .modes { margin-top: 14px; font-size: 13px; }
+      .cta { margin-top: 18px; min-height: 46px; width: auto; gap: 16px; }
     }
   </style>
 </head>
 <body>
-  <main class="wrap">
+  <div class="wrap">
     <header>
-      <div class="brand">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <span>tbwebsite</span>
-      </div>
-      <span class="status">Static Web Playground</span>
+      <svg width="26" height="26" viewBox="0 0 26 26" fill="none" aria-hidden="true">
+        <path d="M4 22 19 7M12 5l11-2-2 11-4-5zM8 18H3l4-4h5v5l-4 4z" stroke="#57c7ff" stroke-width="2" stroke-linejoin="round" fill="#57c7ff"/>
+      </svg>
+      tbfun.club
     </header>
-
-    <section class="intro">
-      <h1>纯前端小游戏与实验作品</h1>
-      <p>无需安装、无需构建，打开浏览器即可直接游玩。所有资源均采用静态文件与原生 Web API 实时生成。</p>
-    </section>
-
-    <a class="hero-card" href="./games/ragdoll-archers/index.html" aria-label="进入 Ragdoll Archers 物理射箭对决">
-      <div>
-        <div class="eyebrow">Featured Game · 即点即玩</div>
-        <h2>Ragdoll Archers · 极简冷石物理射箭</h2>
-        <p>白模胶囊布娃娃站立于深渊浮空石台，实时拉弓体力衰减与震颤、可击落金属头盔、弓身格挡弹箭。自由从 12 种特色箭矢中编组 6 格出战，体验单人无尽 Boss 波次与在线 BO5 房间码对决。</p>
-        <div class="tags">
-          <span class="tag">12 种整活箭矢</span>
-          <span class="tag">BO5 浮空石台</span>
-          <span class="tag">实时动态体力</span>
-          <span class="tag">PeerJS 房间码联机</span>
+    <main>
+      <a class="hero" href="./games/ragdoll-archers/index.html">
+        <div class="copy">
+          <h1>Ragdoll Archers<span>物理射箭对决</span></h1>
+          <p class="description">拉弓、瞄准，把对手射下浮空石台。</p>
+          <p class="modes">单人无尽 · 双人在线对战</p>
+          <span class="cta">开始游戏
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3 10h14m-6-6 6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <p class="hint">手机建议横屏游玩</p>
         </div>
-        <span class="cta">开始游戏 <span aria-hidden="true">→</span></span>
-      </div>
-      <div class="art" aria-hidden="true">
-        <svg viewBox="0 0 420 260" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <svg class="art" viewBox="0 0 420 270" fill="none" aria-hidden="true">
           <defs>
-            <linearGradient id="coldSky" x1="0" y1="0" x2="0" y2="260" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#1e242c" />
-              <stop offset="60%" stop-color="#12171e" />
-              <stop offset="100%" stop-color="#0b0e13" />
-            </linearGradient>
+            <radialGradient id="sky">
+              <stop stop-color="#22384e"/>
+              <stop offset="1" stop-color="#0b1018"/>
+            </radialGradient>
             <linearGradient id="stoneTop" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#64748b" />
-              <stop offset="100%" stop-color="#2b3440" />
+              <stop stop-color="#64748b"/>
+              <stop offset="1" stop-color="#2b3440"/>
             </linearGradient>
           </defs>
-          <rect width="420" height="260" fill="url(#coldSky)" />
-          <!-- Distant low-contrast pillars -->
-          <rect x="34" y="96" width="44" height="164" fill="#141a23" />
-          <rect x="176" y="72" width="68" height="188" fill="#10151c" />
-          <rect x="330" y="108" width="52" height="152" fill="#141a23" />
+          <ellipse cx="210" cy="135" rx="210" ry="135" fill="url(#sky)"/>
+          <path d="M30 195 92 152 124 173 167 131 190 147 233 108 306 170 335 150 390 195V225H30Z" fill="#111c2a"/>
+          <path d="M20 190 95 203 166 165 228 194 284 160 400 204V230H20Z" fill="#0b1018"/>
+          <path d="M88 65h2m51-32h1m144 19h2m66 21h1m-190 42h1m87-90h1m-3 115h2M48 92h1" stroke="#96bcd5" stroke-linecap="round" opacity=".65"/>
           <!-- Floating Left Stone Slab -->
           <polygon points="36,196 146,196 130,236 86,246 48,228" fill="#151b23" />
           <rect x="34" y="182" width="114" height="20" rx="4" fill="url(#stoneTop)" stroke="#0f141b" stroke-width="2" />
@@ -394,13 +244,8 @@
             <line x1="-20" y1="0" x2="-27" y2="4.5" stroke="#38bdf8" stroke-width="2" />
           </g>
         </svg>
-      </div>
-    </a>
-
-    <footer>
-      <span>纯前端静态架构 · 可直接部署至 Cloudflare Workers Static Assets</span>
-      <span>HTML5 · Canvas 2D · Matter.js · PeerJS · Web Audio</span>
-    </footer>
-  </main>
+      </a>
+    </main>
+  </div>
 </body>
 </html>
