@@ -80,6 +80,9 @@ const SNAP_BROADCAST_INTERVAL_MS = 33;
 const INTERP_WINDOW_MS = 36;
 const PVP_ROUND_DELAY_MS = 1800;
 const SOLO_WAVE_DELAY_MS = 1200;
+const PVP_ROUND_COUNTDOWN_SEC = 3;
+const PVP_COUNTDOWN_SYNC_INTERVAL_MS = 250;
+const MAX_RTT_SKEW_COMP_MS = 250;
 
 const BOSS_AVATAR_URLS = {
   colossus: './assets/boss-colossus.webp',
@@ -114,6 +117,9 @@ const ui = {
   bossHudShieldFill: $('bossHudShieldFill'),
   btnFullscreen: $('btnFullscreen'),
   btnPause: $('btnPause'),
+  pvpNetPill: $('pvpNetPill'),
+  pvpNetDot: $('pvpNetDot'),
+  pvpNetText: $('pvpNetText'),
   touchControls: $('touchControls'),
   btnTouchJump: $('btnTouchJump'),
   btnTouchCrouch: $('btnTouchCrouch'),
@@ -150,6 +156,7 @@ const ui = {
   hostRoomCode: $('hostRoomCode'),
   btnCreateRoom: $('btnCreateRoom'),
   btnCopyCode: $('btnCopyCode'),
+  btnCancelHostRoom: $('btnCancelHostRoom'),
   hostStatus: $('hostStatus'),
   joinCodeInput: $('joinCodeInput'),
   btnJoinRoom: $('btnJoinRoom'),
@@ -163,6 +170,9 @@ const ui = {
   roundBanner: $('roundBanner'),
   roundBannerTitle: $('roundBannerTitle'),
   roundBannerSub: $('roundBannerSub'),
+  pvpCountdownOverlay: $('pvpCountdownOverlay'),
+  pvpCountdownNumber: $('pvpCountdownNumber'),
+  pvpCountdownSub: $('pvpCountdownSub'),
   shopModal: $('shopModal'),
   shopTitle: $('shopTitle'),
   shopSubtitle: $('shopSubtitle'),
@@ -185,6 +195,11 @@ const ui = {
   rematchStatus: $('rematchStatus'),
   btnRematch: $('btnRematch'),
   btnVictoryLobby: $('btnVictoryLobby'),
+  pvpWaitOverlay: $('pvpWaitOverlay'),
+  pvpWaitTag: $('pvpWaitTag'),
+  pvpWaitTitle: $('pvpWaitTitle'),
+  pvpWaitDesc: $('pvpWaitDesc'),
+  btnWaitForfeit: $('btnWaitForfeit'),
 };
 
 const sfx = new SoundFX();
@@ -507,7 +522,7 @@ function refreshLoadoutUI() {
 // --- Match State ---
 
 let mode = 'lobby'; // 'lobby' | 'solo' | 'host' | 'client'
-let phase = 'combat'; // 'combat' | 'shop'
+let phase = 'combat'; // 'combat' | 'shop' | 'countdown'
 let paused = false;
 let world = null;
 let econ = null;
@@ -537,6 +552,24 @@ let victoryShown = false;
 let roundBannerKey = '';
 let roundTimer = null;
 let rematchVotes = [false, false];
+let pvpLinkStalled = false;
+let pvpDisconnected = false;
+let pvpRemotePaused = false;
+let pvpRemotePauseReason = '';
+let wasPvpFrozen = false;
+let pvpTransitionRemainingMs = 0;
+let pvpTransitionStartedAt = 0;
+let roundCountdownRemaining = 0;
+let roundCountdownLastStep = 0;
+let roundCountdownLastSyncMs = 0;
+let clientCountdownRemMs = 0;
+let clientCountdownSyncedAt = 0;
+let clientCountdownPaused = false;
+let lastNetPillKey = '';
+let lastWaitOverlayKey = '';
+let lastCountdownVisible = false;
+let lastCountdownNum = '';
+let lastCountdownSub = '';
 
 const keys = { crouch: false };
 let keyCrouchHeld = false;
@@ -587,11 +620,359 @@ function applyOutcomeClass(el, outcome) {
   }
 }
 
+function isTabHidden() {
+  return Boolean(document.hidden || document.visibilityState === 'hidden');
+}
+
+function isPvpHostFrozen() {
+  return mode === 'host' && !victoryShown && (pvpLinkStalled || isTabHidden());
+}
+
+function isPvpClientFrozen() {
+  return mode === 'client' && !victoryShown && (pvpLinkStalled || pvpRemotePaused);
+}
+
+function isPvpFrozen() {
+  return isPvpHostFrozen() || isPvpClientFrozen();
+}
+
+function isCombatInputBlocked() {
+  return (
+    mode === 'lobby'
+    || phase !== 'combat'
+    || paused
+    || isSoloPortraitBlocked()
+    || isPvpFrozen()
+    || victoryShown
+    || !renderState
+    || renderState.w !== -1
+  );
+}
+
+function clearHostWorldInputs() {
+  if (!world || mode !== 'host') return;
+  world.setInput(0, { crouch: false, aim: false, ang: drag.angle, pwr: 0, slot: activeSlot });
+  world.setInput(1, { crouch: false, aim: false, ang: world.archers?.[1]?.aimAngle ?? Math.PI, pwr: 0 });
+  for (let i = 0; i < 2; i++) {
+    const a = world.archers?.[i];
+    if (!a) continue;
+    a.aiming = false;
+    a.draw = 0;
+    a.power = 0;
+  }
+}
+
+function clearAllCombatInputs(notifyHost = false) {
+  cancelLocalDrag(notifyHost);
+  resetCrouch();
+  clearHostWorldInputs();
+}
+
+function hideCountdownUI() {
+  if (ui.pvpCountdownOverlay && (lastCountdownVisible || !ui.pvpCountdownOverlay.classList.contains('hidden'))) {
+    ui.pvpCountdownOverlay.classList.add('hidden');
+  }
+  lastCountdownVisible = false;
+  lastCountdownNum = '';
+  lastCountdownSub = '';
+}
+
+function renderCountdownUI(step, isPaused = false) {
+  if (!ui.pvpCountdownOverlay) return;
+  const displayStep = Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(Number(step) || 1)));
+  const numText = String(displayStep);
+  const subText = isPaused ? '对局已暂停，恢复后继续倒计时' : '即将开战 · 禁止操作';
+  if (ui.pvpCountdownNumber && numText !== lastCountdownNum) {
+    lastCountdownNum = numText;
+    ui.pvpCountdownNumber.textContent = numText;
+  }
+  if (ui.pvpCountdownSub && subText !== lastCountdownSub) {
+    lastCountdownSub = subText;
+    ui.pvpCountdownSub.textContent = subText;
+  }
+  if (!lastCountdownVisible || ui.pvpCountdownOverlay.classList.contains('hidden')) {
+    lastCountdownVisible = true;
+    ui.pvpCountdownOverlay.classList.remove('hidden');
+  }
+}
+
+function clearCountdownState() {
+  roundCountdownRemaining = 0;
+  roundCountdownLastStep = 0;
+  roundCountdownLastSyncMs = 0;
+  clientCountdownRemMs = 0;
+  clientCountdownSyncedAt = 0;
+  clientCountdownPaused = false;
+  hideCountdownUI();
+}
+
+function resetPvpRuntimeState() {
+  pvpLinkStalled = false;
+  pvpDisconnected = false;
+  pvpRemotePaused = false;
+  pvpRemotePauseReason = '';
+  wasPvpFrozen = false;
+  pvpTransitionRemainingMs = 0;
+  pvpTransitionStartedAt = 0;
+  clearCountdownState();
+  lastWaitOverlayKey = 'hidden';
+  if (ui.pvpWaitOverlay) ui.pvpWaitOverlay.classList.add('hidden');
+}
+
+function resetHostRoomUI(statusText = '点击“生成房间码”等待好友加入。') {
+  if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
+  if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
+  if (ui.btnCreateRoom) ui.btnCreateRoom.textContent = '生成房间码';
+  if (ui.btnCancelHostRoom) ui.btnCancelHostRoom.classList.add('hidden');
+  if (ui.hostStatus) {
+    ui.hostStatus.classList.remove('is-offline', 'is-recovered');
+    ui.hostStatus.textContent = statusText;
+  }
+}
+
+function updatePvpNetUI() {
+  const inPvp = mode === 'host' || mode === 'client';
+  if (!inPvp) {
+    if (lastNetPillKey !== 'hidden') {
+      lastNetPillKey = 'hidden';
+      if (ui.pvpNetPill) ui.pvpNetPill.classList.add('hidden');
+    }
+    if (lastWaitOverlayKey !== 'hidden') {
+      lastWaitOverlayKey = 'hidden';
+      if (ui.pvpWaitOverlay) ui.pvpWaitOverlay.classList.add('hidden');
+    }
+    return;
+  }
+
+  const rttValid = typeof net.rttMs === 'number' && Number.isFinite(net.rttMs) && net.rttMs >= 0;
+  const rttText = rttValid ? `${net.rttMs}ms` : '--';
+  const hostHidden = mode === 'host' && isTabHidden();
+  const frozen = !victoryShown && isPvpFrozen();
+
+  let dotState = 'pending';
+  let label = `RTT ${rttText}`;
+
+  if (pvpDisconnected || (!net.connected && net.linkState === 'disconnected')) {
+    dotState = 'offline';
+    label = '连接已断开 · RTT --';
+  } else if (hostHidden && !victoryShown) {
+    dotState = 'paused';
+    label = `房主后台暂停 · RTT ${rttText}`;
+  } else if (pvpLinkStalled && !victoryShown) {
+    dotState = 'stalled';
+    label = '等待响应 · RTT --';
+  } else if (mode === 'client' && pvpRemotePaused && !victoryShown) {
+    dotState = 'paused';
+    label = `${pvpRemotePauseReason === 'host_hidden' ? '房主已切后台' : '房主等待恢复'} · RTT ${rttText}`;
+  } else if (rttValid) {
+    dotState = net.rttMs >= 180 ? 'warn' : 'ok';
+    label = `RTT ${rttText}`;
+  }
+
+  const pillKey = `${dotState}|${label}`;
+  if (pillKey !== lastNetPillKey) {
+    lastNetPillKey = pillKey;
+    if (ui.pvpNetPill) ui.pvpNetPill.classList.remove('hidden');
+    if (ui.pvpNetDot) {
+      ui.pvpNetDot.classList.remove('state-ok', 'state-warn', 'state-pending', 'state-stalled', 'state-paused', 'state-offline');
+      ui.pvpNetDot.classList.add(`state-${dotState}`);
+    }
+    if (ui.pvpNetText) ui.pvpNetText.textContent = label;
+  }
+
+  let waitTag = '';
+  let waitTitle = '';
+  let waitDesc = '';
+  if (frozen) {
+    if (hostHidden) {
+      waitTag = '后台已暂停';
+      waitTitle = '已切到后台，对局暂停';
+      waitDesc = '回到前台且对方连接正常后自动恢复，不会重置比分或回合。';
+    } else if (pvpLinkStalled) {
+      waitTag = '连接等待中';
+      waitTitle = '等待对手响应...';
+      waitDesc = '数据通道暂时无心跳，已冻结当前进度；恢复后自动继续。';
+    } else if (pvpRemotePauseReason === 'host_hidden') {
+      waitTag = '房主暂停';
+      waitTitle = '房主已切到后台';
+      waitDesc = '房主回到页面后自动继续当前进度，不会重置比分。';
+    } else {
+      waitTag = '等待恢复';
+      waitTitle = '等待房主恢复对局...';
+      waitDesc = '对局已暂时冻结，恢复后自动继续当前进度。';
+    }
+  }
+  const waitKey = frozen ? `${waitTag}|${waitTitle}|${waitDesc}` : 'hidden';
+  if (waitKey !== lastWaitOverlayKey) {
+    lastWaitOverlayKey = waitKey;
+    if (ui.pvpWaitOverlay) {
+      ui.pvpWaitOverlay.classList.toggle('hidden', !frozen);
+      if (frozen) {
+        if (ui.pvpWaitTag) ui.pvpWaitTag.textContent = waitTag;
+        if (ui.pvpWaitTitle) ui.pvpWaitTitle.textContent = waitTitle;
+        if (ui.pvpWaitDesc) ui.pvpWaitDesc.textContent = waitDesc;
+      }
+    }
+  }
+}
+
+function sendHostCountdownState(snap = null) {
+  if (mode !== 'host') return;
+  const remMs = Math.max(0, Math.round(roundCountdownRemaining * 1000));
+  const step = Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(roundCountdownRemaining)));
+  const msg = {
+    t: 'round_countdown',
+    remMs,
+    step,
+    paused: isPvpHostFrozen(),
+    round: world?.round || 1,
+  };
+  if (snap) msg.snap = snap;
+  net.send(msg);
+}
+
+function startRoundCountdownHost() {
+  if (mode !== 'host' || !world || !econ) return;
+  phase = 'countdown';
+  clearPause();
+  lastShopRenderKey = '';
+  lastShopGridKey = '';
+  shopEditSlot = -1;
+  shopReady = [false, false];
+  if (ui.shopModal) ui.shopModal.classList.add('hidden');
+  setTouchControlsVisible(false);
+  hideRoundBanner();
+  renderer.clearEffects();
+  renderer.clearDecals();
+
+  world.setEquipment(0, econ.equip[0]);
+  if (econ.mode === 'pvp') world.setEquipment(1, econ.equip[1]);
+  world.syncGold(econ.gold);
+  clearAllCombatInputs(false);
+
+  roundCountdownRemaining = PVP_ROUND_COUNTDOWN_SEC;
+  roundCountdownLastStep = PVP_ROUND_COUNTDOWN_SEC;
+  roundCountdownLastSyncMs = performance.now();
+
+  const snap = world.getSnapshot([]);
+  renderState = snap;
+  lastDockArrowId = null;
+  renderArrowDock(snap.p?.[localPlayerId()]?.at);
+  updateHud(snap);
+  renderCountdownUI(PVP_ROUND_COUNTDOWN_SEC, isPvpHostFrozen());
+  sendHostCountdownState(snap);
+}
+
+function finishRoundCountdownHost() {
+  if (mode !== 'host' || phase !== 'countdown' || isPvpHostFrozen() || victoryShown) return;
+  clearHostWorldInputs();
+  closeShopAndStartRoundHost();
+}
+
+function completePvpRoundTransition() {
+  roundTimer = null;
+  if (mode !== 'host' || !world || !econ || victoryShown) {
+    pvpTransitionRemainingMs = 0;
+    return;
+  }
+  if (isPvpHostFrozen()) {
+    pvpTransitionRemainingMs = Math.max(pvpTransitionRemainingMs, 100);
+    return;
+  }
+  pvpTransitionRemainingMs = 0;
+  roundBannerKey = '';
+  renderer.clearEffects();
+  renderer.clearDecals();
+  world.pendingEquipment = [cloneEquip(econ.equip[0]), cloneEquip(econ.equip[1])];
+  world.syncGold(econ.gold);
+  world.nextRound();
+  const snap = world.getSnapshot([]);
+  renderState = snap;
+  openShopHost(true);
+}
+
+function schedulePvpRoundTransition(delayMs) {
+  clearRoundTimer();
+  pvpTransitionRemainingMs = Math.max(100, delayMs);
+  if (isPvpHostFrozen()) return;
+  pvpTransitionStartedAt = performance.now();
+  roundTimer = setTimeout(completePvpRoundTransition, pvpTransitionRemainingMs);
+}
+
+function syncPvpFreezeState(nowMs = performance.now()) {
+  if (mode !== 'host' && mode !== 'client') return false;
+  const frozen = isPvpFrozen();
+  if (frozen === wasPvpFrozen) return frozen;
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : performance.now();
+
+  if (frozen && !wasPvpFrozen) {
+    wasPvpFrozen = true;
+    accumulator = 0;
+    clearAllCombatInputs(false);
+    if (mode === 'host') {
+      if (roundTimer) {
+        const elapsed = Math.max(0, now - pvpTransitionStartedAt);
+        pvpTransitionRemainingMs = Math.max(100, pvpTransitionRemainingMs - elapsed);
+        clearRoundTimer();
+      }
+      net.send({
+        t: 'link_pause',
+        paused: true,
+        reason: isTabHidden() ? 'host_hidden' : 'peer_stalled',
+      });
+      if (phase === 'countdown') {
+        renderCountdownUI(Math.max(1, Math.ceil(roundCountdownRemaining)), true);
+        sendHostCountdownState();
+      }
+    } else if (phase === 'countdown') {
+      renderCountdownUI(Math.max(1, Math.ceil(clientCountdownRemMs / 1000)), true);
+    }
+  } else if (!frozen && wasPvpFrozen) {
+    wasPvpFrozen = false;
+    accumulator = 0;
+    lastFrameMs = Math.max(lastFrameMs, now);
+    clearAllCombatInputs(false);
+    if (mode === 'host') {
+      net.send({ t: 'link_pause', paused: false });
+      if (pvpTransitionRemainingMs > 0 && phase === 'combat' && world && world.winner !== -1 && world.matchWinner === -1) {
+        schedulePvpRoundTransition(pvpTransitionRemainingMs);
+      }
+      if (phase === 'countdown') {
+        roundCountdownLastSyncMs = now;
+        renderCountdownUI(Math.max(1, Math.ceil(roundCountdownRemaining)), false);
+        sendHostCountdownState();
+      } else if (phase === 'shop') {
+        lastShopTickBroadcast = now;
+        net.send({ t: 'shop_state', shop: buildShopPayload() });
+      } else if (phase === 'combat' && world) {
+        net.send(world.getSnapshot([]));
+      }
+    } else if (phase === 'countdown') {
+      clientCountdownSyncedAt = now;
+      renderCountdownUI(Math.max(1, Math.ceil(clientCountdownRemMs / 1000)), clientCountdownPaused);
+    }
+  }
+
+  updatePvpNetUI();
+  return frozen;
+}
+
 function showPvpMatchResult({ winnerSide, p1Score = 0, p2Score = 0, reason = '', opponentLeft = false }) {
   victoryShown = true;
   cancelLocalDrag(false);
   resetCrouch();
-  if (opponentLeft) net.destroy();
+  clearCountdownState();
+  pvpLinkStalled = false;
+  pvpRemotePaused = false;
+  pvpRemotePauseReason = '';
+  wasPvpFrozen = false;
+  pvpTransitionRemainingMs = 0;
+  lastWaitOverlayKey = 'hidden';
+  if (ui.pvpWaitOverlay) ui.pvpWaitOverlay.classList.add('hidden');
+  if (opponentLeft) {
+    pvpDisconnected = true;
+    net.destroy();
+  }
   clearRoundTimer();
   hideRoundBanner();
   if (ui.shopModal) ui.shopModal.classList.add('hidden');
@@ -599,6 +980,7 @@ function showPvpMatchResult({ winnerSide, p1Score = 0, p2Score = 0, reason = '',
   setTouchControlsVisible(false);
   rematchVotes = [false, false];
   paused = false;
+  updatePvpNetUI();
 
   const outcome = resolveOutcome(winnerSide, getLocalSide()) || 'draw';
   applyOutcomeClass(ui.victoryModal, outcome);
@@ -819,7 +1201,7 @@ function selectSlot(idx, withFeedback = false) {
 }
 
 function triggerJump() {
-  if (mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || !renderState || renderState.w !== -1) return;
+  if (isCombatInputBlocked()) return;
   if (isModalOpen(ui.victoryModal) || isModalOpen(ui.roomModal) || isModalOpen(ui.shopModal)) return;
   sfx.unlock();
   if (mode === 'client') {
@@ -1370,6 +1752,7 @@ function openShopHost(broadcast = true) {
   if (!econ || !world) return;
   phase = 'shop';
   clearPause();
+  clearCountdownState();
   lastShopRenderKey = '';
   lastShopGridKey = '';
   shopEditSlot = -1;
@@ -1396,9 +1779,10 @@ function openShopHost(broadcast = true) {
 }
 
 function closeShopAndStartRoundHost() {
-  if (phase !== 'shop') return;
+  if (phase !== 'shop' && phase !== 'countdown') return;
   phase = 'combat';
   clearPause();
+  clearCountdownState();
   lastShopRenderKey = '';
   lastShopGridKey = '';
   shopEditSlot = -1;
@@ -1426,7 +1810,7 @@ function closeShopAndStartRoundHost() {
 }
 
 function handleHostShopAction(pid, action, itemId = null, extra = null) {
-  if (phase !== 'shop' || !econ || !world) return;
+  if (phase !== 'shop' || !econ || !world || isPvpHostFrozen()) return;
   let changed = false;
 
   if (action === 'buy') {
@@ -1506,7 +1890,7 @@ function handleHostShopAction(pid, action, itemId = null, extra = null) {
     shopReady[pid] = !shopReady[pid];
     changed = true;
     if (shopReady[0] && shopReady[1]) {
-      closeShopAndStartRoundHost();
+      startRoundCountdownHost();
       return;
     }
   }
@@ -1771,21 +2155,7 @@ function updateHud(state) {
                 : `第 ${state.rd || 1} 回合落败 · ${myNote || `当前比分 ${p1Score} : ${p2Score}`}`;
           showRoundBanner(bannerTitle, bannerSub, outcome);
           if (mode === 'host') {
-            clearRoundTimer();
-            roundTimer = setTimeout(() => {
-              roundTimer = null;
-              if (mode === 'host' && world && econ) {
-                roundBannerKey = '';
-                renderer.clearEffects();
-                renderer.clearDecals();
-                world.pendingEquipment = [cloneEquip(econ.equip[0]), cloneEquip(econ.equip[1])];
-                world.syncGold(econ.gold);
-                world.nextRound();
-                const snap = world.getSnapshot([]);
-                renderState = snap;
-                openShopHost(true);
-              }
-            }, PVP_ROUND_DELAY_MS);
+            schedulePvpRoundTransition(PVP_ROUND_DELAY_MS);
           }
         }
       }
@@ -1863,12 +2233,13 @@ function showMatchUI() {
   if (ui.arrowDock) ui.arrowDock.classList.remove('hidden');
   if (ui.btnPause) ui.btnPause.classList.remove('hidden');
   if (ui.btnFullscreen) ui.btnFullscreen.classList.toggle('hidden', !canFullscreen);
-  setTouchControlsVisible(phase !== 'shop');
+  setTouchControlsVisible(phase === 'combat');
 
   const me = localPlayerId();
   if (ui.btnJumpP1) ui.btnJumpP1.disabled = me !== 0;
   if (ui.btnJumpP2) ui.btnJumpP2.disabled = me !== 1;
   renderArrowDock();
+  updatePvpNetUI();
 }
 
 function returnToLobby(notice = '') {
@@ -1877,6 +2248,7 @@ function returnToLobby(notice = '') {
   mode = 'lobby';
   phase = 'combat';
   clearPause();
+  resetPvpRuntimeState();
   lastShopRenderKey = '';
   lastShopGridKey = '';
   world = null;
@@ -1924,11 +2296,10 @@ function returnToLobby(notice = '') {
   hideRoundBanner();
   if (ui.lobbyOverlay) ui.lobbyOverlay.classList.remove('hidden');
 
-  if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
-  if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
-  if (ui.hostStatus) ui.hostStatus.textContent = notice || '点击“生成房间码”等待好友加入。';
+  resetHostRoomUI(notice || '点击“生成房间码”等待好友加入。');
   if (ui.joinStatus) ui.joinStatus.textContent = '';
   if (notice && ui.roomModal) ui.roomModal.classList.remove('hidden');
+  updatePvpNetUI();
   syncSoloPresetUI();
   refreshLoadoutUI();
 }
@@ -1940,6 +2311,7 @@ function startSolo() {
   mode = 'solo';
   phase = 'combat';
   paused = false;
+  resetPvpRuntimeState();
   victoryShown = false;
   roundBannerKey = '';
   roundSettledKey = '';
@@ -1980,6 +2352,8 @@ function startHostMatch() {
   mode = 'host';
   phase = 'shop';
   paused = false;
+  resetPvpRuntimeState();
+  pvpLinkStalled = net.linkState === 'stalled';
   victoryShown = false;
   roundBannerKey = '';
   roundSettledKey = '';
@@ -2018,6 +2392,8 @@ function resetMatchHost() {
   if (!world) return;
   clearRoundTimer();
   clearPause();
+  clearCountdownState();
+  pvpTransitionRemainingMs = 0;
   lastShopRenderKey = '';
   lastShopGridKey = '';
   victoryShown = false;
@@ -2191,6 +2567,39 @@ function buildInterpolatedState(now) {
 
 // --- Network Callbacks ---
 
+net.onSignalingStatus = (info) => {
+  if (mode !== 'lobby' || !info) return;
+  const state = info.state;
+  if (ui.hostStatus) {
+    ui.hostStatus.textContent = info.message || '点击“生成房间码”等待好友加入。';
+    ui.hostStatus.classList.toggle('is-offline', state === 'offline' || state === 'closed');
+    ui.hostStatus.classList.toggle('is-recovered', state === 'online' && Boolean(info.recovered));
+  }
+  if (ui.btnCopyCode) {
+    ui.btnCopyCode.disabled = !(state === 'online' && Boolean(net.roomCode));
+  }
+  if (ui.btnCancelHostRoom) {
+    ui.btnCancelHostRoom.classList.toggle('hidden', !(state === 'online' || state === 'offline' || state === 'closed'));
+  }
+  if (ui.btnCreateRoom) {
+    ui.btnCreateRoom.textContent = state === 'online' || state === 'offline' || state === 'closed' ? '重新创建' : '生成房间码';
+  }
+  if (state === 'closed' && ui.hostRoomCode) {
+    ui.hostRoomCode.textContent = '----';
+  }
+};
+
+net.onLinkStatus = (info) => {
+  if (mode !== 'host' && mode !== 'client') return;
+  if (info?.state === 'stalled') {
+    pvpLinkStalled = true;
+  } else if (info?.state === 'healthy') {
+    pvpLinkStalled = false;
+  }
+  syncPvpFreezeState();
+  updatePvpNetUI();
+};
+
 net.onConnected = () => {
   if (net.isHost) {
     if (ui.hostStatus) ui.hostStatus.textContent = '对手已加入，正在开战...';
@@ -2201,8 +2610,9 @@ net.onConnected = () => {
   }
 };
 
-net.onDisconnect = () => {
+net.onDisconnect = (info) => {
   if (mode === 'host' || mode === 'client') {
+    const reason = info?.reason === 'timeout' ? '对手响应超时' : '对手已掉线';
     if (!victoryShown) {
       const p1Score = renderState?.p1Score ?? renderState?.sc?.[0] ?? 0;
       const p2Score = renderState?.p2Score ?? renderState?.sc?.[1] ?? 0;
@@ -2210,14 +2620,20 @@ net.onDisconnect = () => {
         winnerSide: getLocalSide(),
         p1Score,
         p2Score,
-        reason: '对手已掉线',
+        reason,
         opponentLeft: true,
       });
       sfx.playMatchWin();
     } else {
+      pvpDisconnected = true;
       net.destroy();
+      clearCountdownState();
+      if (ui.pvpWaitOverlay) ui.pvpWaitOverlay.classList.add('hidden');
       if (ui.btnRematch) ui.btnRematch.disabled = true;
-      if (ui.rematchStatus) ui.rematchStatus.textContent = '对手已离开房间';
+      if (ui.rematchStatus) {
+        ui.rematchStatus.textContent = info?.reason === 'timeout' ? '对手响应超时，连接已断开' : '对手已离开房间';
+      }
+      updatePvpNetUI();
     }
   }
 };
@@ -2257,16 +2673,19 @@ net.onMessage = (msg) => {
   }
 
   if (mode === 'host') {
+    const hostBlocked = typeof isPvpHostFrozen === 'function' ? isPvpHostFrozen() : false;
     if (msg.t === 'in' && world) {
-      world.setInput(1, {
-        crouch: Boolean(msg.crouch),
-        aim: Boolean(msg.aim),
-        ang: Number.isFinite(msg.ang) ? msg.ang : Math.PI,
-        pwr: Number.isFinite(msg.pwr) ? msg.pwr : 0,
-        slot: typeof msg.slot === 'number' ? msg.slot : undefined,
-      });
+      if (phase === 'combat' && !hostBlocked) {
+        world.setInput(1, {
+          crouch: Boolean(msg.crouch),
+          aim: Boolean(msg.aim),
+          ang: Number.isFinite(msg.ang) ? msg.ang : Math.PI,
+          pwr: Number.isFinite(msg.pwr) ? msg.pwr : 0,
+          slot: typeof msg.slot === 'number' ? msg.slot : undefined,
+        });
+      }
     } else if (msg.t === 'act' && world) {
-      if (phase !== 'shop') {
+      if (phase === 'combat' && !hostBlocked) {
         if (msg.kind === 'shoot') {
           if (typeof msg.slot === 'number') world.selectArrowSlot(1, msg.slot);
           world.shoot(1, Number.isFinite(msg.ang) ? msg.ang : Math.PI);
@@ -2275,11 +2694,11 @@ net.onMessage = (msg) => {
         }
       }
     } else if (msg.t === 'shop_buy' && world) {
-      handleHostShopAction(1, 'buy', msg.item);
+      if (!hostBlocked) handleHostShopAction(1, 'buy', msg.item);
     } else if (msg.t === 'shop_repair' && world) {
-      handleHostShopAction(1, 'repair', msg.item || 'chestplate');
+      if (!hostBlocked) handleHostShopAction(1, 'repair', msg.item || 'chestplate');
     } else if (msg.t === 'shop_ready' && world) {
-      handleHostShopAction(1, 'ready');
+      if (!hostBlocked) handleHostShopAction(1, 'ready');
     } else if (msg.t === 'rematch') {
       rematchVotes[1] = true;
       updateRematchText();
@@ -2297,6 +2716,8 @@ net.onMessage = (msg) => {
       clearRoundTimer();
       mode = 'client';
       clearPause();
+      resetPvpRuntimeState();
+      pvpLinkStalled = net.linkState === 'stalled';
       lastShopRenderKey = '';
       lastShopGridKey = '';
       victoryShown = false;
@@ -2330,9 +2751,48 @@ net.onMessage = (msg) => {
       net.send({ t: 'hello', loadout: [...loadoutSlots], randomMode });
     } else if (msg.t === 'st') {
       applyClientSnapshot(msg);
+    } else if (msg.t === 'link_pause') {
+      pvpRemotePaused = Boolean(msg.paused);
+      pvpRemotePauseReason = msg.reason || '';
+      if (pvpRemotePaused) {
+        cancelLocalDrag(false);
+        resetCrouch();
+      }
+      syncPvpFreezeState();
+      updatePvpNetUI();
+    } else if (msg.t === 'round_countdown') {
+      phase = 'countdown';
+      clearPause();
+      cancelLocalDrag(false);
+      resetCrouch();
+      setTouchControlsVisible(false);
+      hideRoundBanner();
+      lastShopRenderKey = '';
+      lastShopGridKey = '';
+      if (ui.shopModal) ui.shopModal.classList.add('hidden');
+      if (msg.snap) {
+        prevSnap = null;
+        currSnap = null;
+        lastDockArrowId = null;
+        renderer.clearEffects();
+        renderer.clearDecals();
+        renderArrowDock(msg.snap.p?.[localPlayerId()]?.at);
+        applyClientSnapshot(msg.snap);
+      }
+      clientCountdownPaused = Boolean(msg.paused);
+      const oneWayMs = !clientCountdownPaused && typeof net.rttMs === 'number' && Number.isFinite(net.rttMs)
+        ? Math.min(MAX_RTT_SKEW_COMP_MS, Math.max(0, net.rttMs * 0.5))
+        : 0;
+      clientCountdownRemMs = Math.max(1, (Number(msg.remMs) || 0) - oneWayMs);
+      clientCountdownSyncedAt = performance.now();
+      renderCountdownUI(
+        Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(clientCountdownRemMs / 1000))),
+        clientCountdownPaused || isPvpClientFrozen(),
+      );
     } else if (msg.t === 'shop_state') {
       phase = 'shop';
       clearPause();
+      clearCountdownState();
       cancelLocalDrag(false);
       resetCrouch();
       setTouchControlsVisible(false);
@@ -2356,6 +2816,7 @@ net.onMessage = (msg) => {
     } else if (msg.t === 'shop_end') {
       phase = 'combat';
       clearPause();
+      clearCountdownState();
       lastShopRenderKey = '';
       lastShopGridKey = '';
       cancelLocalDrag(false);
@@ -2375,6 +2836,7 @@ net.onMessage = (msg) => {
       }
     } else if (msg.t === 'round') {
       clearPause();
+      clearCountdownState();
       roundBannerKey = '';
       cancelLocalDrag(false);
       hideRoundBanner();
@@ -2390,6 +2852,8 @@ net.onMessage = (msg) => {
     } else if (msg.t === 'reset') {
       clearRoundTimer();
       clearPause();
+      clearCountdownState();
+      pvpTransitionRemainingMs = 0;
       lastShopRenderKey = '';
       lastShopGridKey = '';
       victoryShown = false;
@@ -2443,7 +2907,7 @@ if (ui.touchControls) {
 ui.canvas.addEventListener('pointerdown', (e) => {
   if (e.button !== 0 && e.pointerType === 'mouse') return;
   if (drag.active) return; // Ignore secondary fingers while aiming
-  if (mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || !renderState || renderState.w !== -1) return;
+  if (isCombatInputBlocked()) return;
   if (isModalOpen(ui.roomModal) || isModalOpen(ui.pauseModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
 
   const pid = localPlayerId();
@@ -2473,6 +2937,10 @@ ui.canvas.addEventListener('pointerdown', (e) => {
 
 ui.canvas.addEventListener('pointermove', (e) => {
   if (!drag.active || e.pointerId !== drag.pointerId) return;
+  if (isCombatInputBlocked()) {
+    cancelLocalDrag(false);
+    return;
+  }
   if (e.pointerType !== 'mouse') e.preventDefault();
   const pt = toCanvasCoords(e);
   drag.curX = pt.x;
@@ -2498,6 +2966,7 @@ function releaseShot(e) {
   drag.power = 0;
   sfx.resetDraw();
 
+  if (isCombatInputBlocked()) return;
   if (dist < MIN_DRAG_PX) {
     if (mode === 'client') sendClientInput(true);
     return;
@@ -2525,6 +2994,25 @@ window.addEventListener('blur', () => {
   cancelLocalDrag(true);
   resetCrouch();
 });
+
+function handleVisibilityChange() {
+  if (mode === 'host') {
+    if (!isTabHidden() && net.connected) {
+      net.sendPingNow();
+    }
+    syncPvpFreezeState();
+    updatePvpNetUI();
+  } else if (mode === 'client') {
+    if (isTabHidden()) {
+      cancelLocalDrag(true);
+      resetCrouch();
+    } else if (net.connected) {
+      net.sendPingNow();
+    }
+    updatePvpNetUI();
+  }
+}
+document.addEventListener('visibilitychange', handleVisibilityChange);
 
 const handleViewportResize = () => {
   renderer.resize();
@@ -2562,7 +3050,7 @@ function handleKeyDown(e) {
     return;
   }
 
-  if (typing || mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || isModalOpen(ui.shopModal)) return;
+  if (typing || isCombatInputBlocked() || isModalOpen(ui.shopModal)) return;
 
   if (e.code === 'KeyA' || e.code === 'ArrowLeft') {
     e.preventDefault();
@@ -2595,7 +3083,7 @@ window.addEventListener('keyup', (e) => {
 });
 
 window.addEventListener('wheel', (e) => {
-  if (mode === 'lobby' || phase === 'shop' || paused || isSoloPortraitBlocked() || isModalOpen(ui.roomModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
+  if (isCombatInputBlocked() || isModalOpen(ui.roomModal) || isModalOpen(ui.victoryModal) || isModalOpen(ui.shopModal)) return;
   if (Math.abs(e.deltaY) < 4) return;
   selectSlot(activeSlot + (e.deltaY > 0 ? 1 : -1), true);
 }, { passive: true });
@@ -2670,7 +3158,7 @@ if (ui.btnTouchCrouch) {
   ui.btnTouchCrouch.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (isSoloPortraitBlocked()) return;
+    if (isCombatInputBlocked()) return;
     try { ui.btnTouchCrouch.setPointerCapture(e.pointerId); } catch {}
     touchCrouchPointers.add(e.pointerId);
     sfx.unlock();
@@ -2716,7 +3204,7 @@ if (ui.btnPause) ui.btnPause.addEventListener('click', () => {
   setPaused(!paused);
 });
 if (ui.btnResume) ui.btnResume.addEventListener('click', () => setPaused(false));
-if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', () => {
+function forfeitCurrentMatch() {
   if ((mode === 'host' || mode === 'client') && !victoryShown && net.connected) {
     net.send({
       t: 'forfeit',
@@ -2726,7 +3214,10 @@ if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', () => {
     });
   }
   returnToLobby();
-});
+}
+
+if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', forfeitCurrentMatch);
+if (ui.btnWaitForfeit) ui.btnWaitForfeit.addEventListener('click', forfeitCurrentMatch);
 
 if (ui.optSound) {
   ui.optSound.addEventListener('change', () => {
@@ -2780,10 +3271,16 @@ if (ui.btnCloseRoom) {
     if (mode === 'lobby' && net.peer) {
       net.destroy();
       if (ui.joinStatus) ui.joinStatus.textContent = '';
-      if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
-      if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
-      if (ui.hostStatus) ui.hostStatus.textContent = '点击“生成房间码”等待好友加入。';
+      resetHostRoomUI();
     }
+  });
+}
+
+if (ui.btnCancelHostRoom) {
+  ui.btnCancelHostRoom.addEventListener('click', () => {
+    if (mode !== 'lobby') return;
+    net.destroy();
+    resetHostRoomUI();
   });
 }
 
@@ -2791,7 +3288,10 @@ if (ui.btnCreateRoom) {
   ui.btnCreateRoom.addEventListener('click', async () => {
     sfx.unlock();
     ui.btnCreateRoom.disabled = true;
-    if (ui.hostStatus) ui.hostStatus.textContent = '正在创建房间...';
+    if (ui.hostStatus) {
+      ui.hostStatus.classList.remove('is-offline', 'is-recovered');
+      ui.hostStatus.textContent = '正在创建房间...';
+    }
     try {
       const code = await net.hostRoom((status) => {
         if (ui.hostStatus) ui.hostStatus.textContent = status;
@@ -2800,7 +3300,7 @@ if (ui.btnCreateRoom) {
       if (ui.btnCopyCode) ui.btnCopyCode.disabled = false;
     } catch (err) {
       if (err?.name === 'AbortError') return;
-      if (ui.hostStatus) ui.hostStatus.textContent = err?.message || '创建失败，请重试';
+      resetHostRoomUI(err?.message || '创建失败，请重试');
     } finally {
       ui.btnCreateRoom.disabled = false;
     }
@@ -2950,8 +3450,14 @@ function frame(now) {
     return;
   }
 
+  if (mode === 'host' || mode === 'client') {
+    syncPvpFreezeState(now);
+  }
+
   if ((mode === 'solo' || mode === 'host') && world && !victoryShown) {
-    if (phase === 'shop') {
+    if (mode === 'host' && isPvpHostFrozen()) {
+      accumulator = 0;
+    } else if (phase === 'shop') {
       if (mode === 'host' && econ) {
         shopCountdown = Math.max(0, shopCountdown - dt);
         const sec = Math.ceil(shopCountdown);
@@ -2963,10 +3469,24 @@ function frame(now) {
           net.send({ t: 'shop_state', shop: payload });
         }
         if (shopCountdown <= 0) {
-          closeShopAndStartRoundHost();
+          startRoundCountdownHost();
         }
       }
       accumulator = 0;
+    } else if (phase === 'countdown' && mode === 'host') {
+      accumulator = 0;
+      roundCountdownRemaining = Math.max(0, roundCountdownRemaining - dt);
+      if (roundCountdownRemaining <= 0) {
+        finishRoundCountdownHost();
+      } else {
+        const step = Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(roundCountdownRemaining)));
+        renderCountdownUI(step, false);
+        if (step !== roundCountdownLastStep || now - roundCountdownLastSyncMs >= PVP_COUNTDOWN_SYNC_INTERVAL_MS) {
+          roundCountdownLastStep = step;
+          roundCountdownLastSyncMs = now;
+          sendHostCountdownState();
+        }
+      }
     } else {
       const portraitBlocked = syncPortraitOverlayState();
       const freezeSim = mode === 'solo' && (paused || portraitBlocked);
@@ -3005,11 +3525,20 @@ function frame(now) {
       }
     }
   } else if (mode === 'client') {
-    if (phase !== 'shop' && !victoryShown) sendClientInput(false);
+    if (phase === 'countdown' && !victoryShown) {
+      if (!clientCountdownPaused && !isPvpClientFrozen()) {
+        const estMs = Math.max(1, clientCountdownRemMs - Math.max(0, now - clientCountdownSyncedAt));
+        renderCountdownUI(Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(estMs / 1000))), false);
+      } else {
+        renderCountdownUI(Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(clientCountdownRemMs / 1000))), true);
+      }
+    } else if (phase === 'combat' && !victoryShown && !isPvpClientFrozen()) {
+      sendClientInput(false);
+    }
     renderState = buildInterpolatedState(now);
   }
 
-  if (drag.active && phase !== 'shop' && !paused) {
+  if (drag.active && phase === 'combat' && !paused && !isPvpFrozen()) {
     const localState = renderState?.p?.[localPlayerId()];
     if (localState?.am) {
       sfx.playBowCreak(localState.pw || 0);

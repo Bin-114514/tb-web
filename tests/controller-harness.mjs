@@ -34,11 +34,24 @@ export async function loadGame() {
   };
   const timers = new Map();
   let timerId = 0;
+  const docListeners = new Map();
+  const document = {
+    hidden: false,
+    visibilityState: 'visible',
+    getElementById: element,
+    addEventListener(name, fn) {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push(fn);
+    },
+    dispatch(name) {
+      for (const fn of docListeners.get(name) || []) fn();
+    },
+    documentElement: {},
+  };
   const window = { addEventListener() {}, devicePixelRatio: 1 };
   globalThis.window = window;
   const context = vm.createContext({
-    ...bindings, window, console, performance,
-    document: { getElementById: element, addEventListener() {}, documentElement: {} },
+    ...bindings, window, console, performance, document,
     localStorage: { getItem() { return null; }, setItem() {} },
     requestAnimationFrame() {},
     setTimeout(fn) { timers.set(++timerId, fn); return timerId; },
@@ -51,5 +64,6 @@ export async function loadGame() {
     run: code => vm.runInContext(code, context, { timeout: 5000 }),
     element,
     timers,
+    document,
   };
 }

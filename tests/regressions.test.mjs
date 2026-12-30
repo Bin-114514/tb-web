@@ -597,3 +597,257 @@ test('SoundFX.unlock resumes both suspended and interrupted AudioContext states'
     globalThis.window.webkitAudioContext = prevWebkitAudioContext;
   }
 });
+
+test('NetworkManager ping/pong validates session and seq, rejects unmatched replies, clears stale RTT, and recovers before timeout', () => {
+  const net = new NetworkManager();
+  let now = 1000;
+  net._now = () => now;
+  const sent = [];
+  const conn = new Connection();
+  conn.send = (msg) => sent.push(msg);
+  conn.open = true;
+  const statuses = [];
+  net.onLinkStatus = (s) => statuses.push(s);
+
+  net._bindConn(conn, net._sessionId, true);
+  // Initial ping sent on open
+  const firstPing = sent.find((m) => m.t === 'ping');
+  assert.ok(firstPing);
+  assert.equal(firstPing.sid, net._sessionId);
+  assert.equal(net.rttMs, null);
+
+  // Unmatched session or unknown seq must be rejected and must not update RTT or liveness
+  now = 1045;
+  conn.emit('data', { t: 'pong', sid: firstPing.sid + 99, seq: firstPing.seq });
+  conn.emit('data', { t: 'pong', sid: firstPing.sid, seq: 999 });
+  assert.equal(net.rttMs, null);
+  assert.equal(net._lastHeardAt, 1000);
+
+  // Valid pong sets exact monotonic RTT
+  now = 1062;
+  conn.emit('data', { t: 'pong', sid: firstPing.sid, seq: firstPing.seq });
+  assert.equal(net.rttMs, 62);
+  assert.equal(net.linkState, 'healthy');
+
+  // Duplicate pong for already-consumed seq is ignored
+  now = 1200;
+  conn.emit('data', { t: 'pong', sid: firstPing.sid, seq: firstPing.seq });
+  assert.equal(net.rttMs, 62);
+
+  // Incoming ping replies with matching pong without leaking into onMessage
+  let leaked = 0;
+  net.onMessage = () => { leaked += 1; };
+  conn.emit('data', { t: 'ping', sid: 'peer-s', seq: 7 });
+  assert.equal(leaked, 0);
+  assert.deepEqual(sent.at(-1), { t: 'pong', sid: 'peer-s', seq: 7 });
+
+  // Stall clears stale RTT without disconnecting; subsequent pong recovers
+  now = 4300;
+  net.tickLiveness(now);
+  assert.equal(net.linkState, 'stalled');
+  assert.equal(net.rttMs, null);
+  assert.equal(net.connected, true);
+  const recoveryPing = sent.filter((m) => m.t === 'ping').at(-1);
+  now = 4340;
+  conn.emit('data', { t: 'pong', sid: recoveryPing.sid, seq: recoveryPing.seq });
+  assert.equal(net.linkState, 'healthy');
+  assert.equal(net.rttMs, 40);
+
+  net.destroy();
+});
+
+test('NetworkManager distinguishes bounded liveness timeout from RTC close and locks started sessions', async () => {
+  const net = new NetworkManager();
+  let now = 100;
+  net._now = () => now;
+  const disconnects = [];
+  net.onDisconnect = (info) => disconnects.push(info);
+
+  const ready = net.hostRoom();
+  const peer = net.peer;
+  peer.emit('open');
+  await ready;
+
+  const conn1 = new Connection();
+  conn1.send = () => {};
+  conn1.open = true;
+  peer.emit('connection', conn1);
+  conn1.emit('open');
+
+  // Second connection rejected while session is live
+  const conn2 = new Connection();
+  conn2.send = () => {};
+  peer.emit('connection', conn2);
+  assert.equal(conn2.closed, true);
+
+  // Advance past liveness timeout -> terminal disconnect with reason 'timeout'
+  now = 100 + net.livenessTimeoutMs + 1;
+  net.tickLiveness(now);
+  assert.equal(net.connected, false);
+  assert.equal(disconnects.length, 1);
+  assert.equal(disconnects[0].reason, 'timeout');
+
+  // Late arrival after session ended must still be rejected (no inheritance)
+  const conn3 = new Connection();
+  conn3.send = () => {};
+  peer.emit('connection', conn3);
+  assert.equal(conn3.closed, true);
+
+  // Fresh session: normal RTC close reports reason 'close'
+  const net2 = new NetworkManager();
+  const d2 = [];
+  net2.onDisconnect = (info) => d2.push(info);
+  const c = new Connection();
+  c.send = () => {};
+  c.open = true;
+  net2._bindConn(c, net2._sessionId, true);
+  c.close();
+  assert.equal(d2.length, 1);
+  assert.equal(d2[0].reason, 'close');
+
+  net.destroy();
+  net2.destroy();
+});
+
+test('NetworkManager host signaling emits offline/recovered/closed before match and ignores after session starts', async () => {
+  const net = new NetworkManager();
+  const events = [];
+  net.onSignalingStatus = (e) => events.push(e);
+
+  const ready = net.hostRoom();
+  const peer = net.peer;
+  peer.emit('open');
+  await ready;
+
+  peer.emit('disconnected');
+  assert.equal(net.signalingState, 'offline');
+
+  peer.emit('open');
+  assert.equal(net.signalingState, 'online');
+  assert.equal(events.at(-1).recovered, true);
+
+  // Once a match starts, peer signaling disconnect must not disturb live match status
+  const conn = new Connection();
+  conn.send = () => {};
+  conn.open = true;
+  peer.emit('connection', conn);
+  conn.emit('open');
+  const countBefore = events.length;
+  peer.emit('disconnected');
+  peer.emit('close');
+  assert.equal(events.length, countBefore);
+  assert.equal(net.connected, true);
+
+  net.destroy();
+});
+
+test('NetworkManager bidirectional liveness ignores incoming pings and data without matching pong, then recovers on matching pong', () => {
+  const net = new NetworkManager();
+  let now = 1000;
+  net._now = () => now;
+  const sent = [];
+  const delivered = [];
+  const conn = new Connection();
+  conn.send = (msg) => sent.push(msg);
+  conn.open = true;
+  net.onMessage = (msg) => delivered.push(msg);
+
+  net._bindConn(conn, net._sessionId, true);
+  const initialPing = sent.find((m) => m.t === 'ping');
+  now = 1025;
+  conn.emit('data', { t: 'pong', sid: initialPing.sid, seq: initialPing.seq });
+  assert.equal(net.linkState, 'healthy');
+  assert.equal(net.rttMs, 25);
+
+  // Regular incoming pings and snapshots arrive, but NO matching pong returns
+  now = 2500;
+  conn.emit('data', { t: 'ping', sid: 'peer-1', seq: 1 });
+  conn.emit('data', { t: 'st', tick: 1 });
+  now = 4100;
+  net.tickLiveness(now);
+  assert.equal(net.linkState, 'stalled');
+  assert.equal(net.rttMs, null);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(sent.find((m) => m.t === 'pong' && m.sid === 'peer-1' && m.seq === 1), { t: 'pong', sid: 'peer-1', seq: 1 });
+
+  // While stalled, incoming pings are still answered and data is still delivered WITHOUT clearing stall
+  now = 5500;
+  conn.emit('data', { t: 'ping', sid: 'peer-1', seq: 2 });
+  conn.emit('data', { t: 'st', tick: 2 });
+  net.tickLiveness(now);
+  assert.equal(net.linkState, 'stalled');
+  assert.equal(net.rttMs, null);
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(sent.find((m) => m.t === 'pong' && m.sid === 'peer-1' && m.seq === 2), { t: 'pong', sid: 'peer-1', seq: 2 });
+
+  // Matching pong for current session restores healthy link and RTT
+  const recoveryPing = sent.filter((m) => m.t === 'ping').at(-1);
+  now = 5535;
+  conn.emit('data', { t: 'pong', sid: recoveryPing.sid, seq: recoveryPing.seq });
+  assert.equal(net.linkState, 'healthy');
+  assert.equal(net.rttMs, 35);
+
+  // Continuing incoming pings and data with no matching pong still hits bounded liveness timeout
+  const disconnects = [];
+  net.onDisconnect = (info) => disconnects.push(info);
+  now = 5535 + 4000;
+  conn.emit('data', { t: 'ping', sid: 'peer-1', seq: 3 });
+  conn.emit('data', { t: 'st', tick: 3 });
+  net.tickLiveness(now);
+  assert.equal(net.linkState, 'stalled');
+  now = 5535 + net.livenessTimeoutMs + 1;
+  conn.emit('data', { t: 'ping', sid: 'peer-1', seq: 4 });
+  conn.emit('data', { t: 'st', tick: 4 });
+  net.tickLiveness(now);
+  assert.equal(net.connected, false);
+  assert.equal(disconnects.length, 1);
+  assert.equal(disconnects[0].reason, 'timeout');
+
+  net.destroy();
+});
+
+test('NetworkManager removes RTCPeerConnection listeners on explicit destroy and on close', () => {
+  const makePcConn = () => {
+    const listeners = new Map();
+    const pc = {
+      connectionState: 'connected',
+      iceConnectionState: 'connected',
+      addEventListener(name, fn) {
+        if (!listeners.has(name)) listeners.set(name, new Set());
+        listeners.get(name).add(fn);
+      },
+      removeEventListener(name, fn) {
+        listeners.get(name)?.delete(fn);
+      },
+      count(name) {
+        return listeners.get(name)?.size || 0;
+      },
+    };
+    const conn = new Connection();
+    conn.send = () => {};
+    conn.open = true;
+    conn.peerConnection = pc;
+    return { conn, pc };
+  };
+
+  // Explicit destroy path
+  const net1 = new NetworkManager();
+  const a = makePcConn();
+  net1._bindConn(a.conn, net1._sessionId, true);
+  assert.equal(a.pc.count('connectionstatechange'), 1);
+  assert.equal(a.pc.count('iceconnectionstatechange'), 1);
+  net1.destroy();
+  assert.equal(a.pc.count('connectionstatechange'), 0);
+  assert.equal(a.pc.count('iceconnectionstatechange'), 0);
+
+  // Close path
+  const net2 = new NetworkManager();
+  const b = makePcConn();
+  net2._bindConn(b.conn, net2._sessionId, true);
+  assert.equal(b.pc.count('connectionstatechange'), 1);
+  assert.equal(b.pc.count('iceconnectionstatechange'), 1);
+  b.conn.close();
+  assert.equal(b.pc.count('connectionstatechange'), 0);
+  assert.equal(b.pc.count('iceconnectionstatechange'), 0);
+  net2.destroy();
+});

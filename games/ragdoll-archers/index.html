@@ -66,6 +66,11 @@
         <button type="button" class="icon-btn pause-btn hidden" id="btnPause" title="暂停与设置 (ESC)" aria-label="暂停与设置">⚙</button>
       </div>
 
+      <div class="net-status-pill hidden" id="pvpNetPill">
+        <span class="net-dot state-pending" id="pvpNetDot" aria-hidden="true"></span>
+        <span class="net-status-text" id="pvpNetText">RTT --</span>
+      </div>
+
       <!-- Mobile Touch Action Controls -->
       <div class="touch-controls hidden" id="touchControls" aria-label="触控操作">
         <button type="button" class="touch-btn jump" id="btnTouchJump" aria-label="跳跃或起身"><span>↑</span><small>JUMP</small></button>
@@ -140,6 +145,11 @@
         <div class="round-banner-sub" id="roundBannerSub">双柱悬台</div>
       </div>
 
+      <div class="countdown-banner hidden" id="pvpCountdownOverlay" aria-live="assertive">
+        <div class="countdown-number" id="pvpCountdownNumber">3</div>
+        <div class="countdown-sub" id="pvpCountdownSub">准备开战</div>
+      </div>
+
       <!-- Lobby Overlay -->
       <section class="overlay" id="lobbyOverlay">
         <a class="back-home" href="../../index.html">← 返回首页</a>
@@ -211,6 +221,7 @@
               <div class="room-btn-row">
                 <button type="button" class="btn primary small" id="btnCreateRoom">生成房间码</button>
                 <button type="button" class="btn ghost small" id="btnCopyCode" disabled>复制房间码</button>
+                <button type="button" class="btn ghost small hidden" id="btnCancelHostRoom">取消房间</button>
               </div>
               <div class="room-status" id="hostStatus">点击“生成房间码”等待好友加入。</div>
             </div>
@@ -318,6 +329,17 @@
           <div class="mode-buttons">
             <button type="button" class="btn primary" id="btnRematch">再来一局</button>
             <button type="button" class="btn ghost" id="btnVictoryLobby">返回大厅</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="overlay modal-bg wait-overlay hidden" id="pvpWaitOverlay" role="status" aria-live="polite">
+        <div class="modal-card wait-card">
+          <div class="victory-tag wait-tag" id="pvpWaitTag">连接等待中</div>
+          <h2 id="pvpWaitTitle">等待对手响应...</h2>
+          <p class="wait-desc" id="pvpWaitDesc">对局已暂时冻结，恢复后继续当前进度。</p>
+          <div class="mode-buttons">
+            <button type="button" class="btn ghost small" id="btnWaitForfeit">退出对局</button>
           </div>
         </div>
       </section>

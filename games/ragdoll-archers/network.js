@@ -3,6 +3,11 @@
 const PEER_PREFIX = 'tb-ragdoll-archer-';
 const MAX_HOST_ATTEMPTS = 5;
 const JOIN_TIMEOUT_MS = 10000;
+const PING_INTERVAL_MS = 1000;
+const STALL_THRESHOLD_MS = 3000;
+const LIVENESS_TIMEOUT_MS = 12000;
+const HEARTBEAT_TICK_MS = 500;
+const MAX_PENDING_PINGS = 8;
 const PEER_OPTIONS = {
   debug: 0,
   config: {
@@ -31,12 +36,120 @@ export class NetworkManager {
     this.roomCode = '';
     this.isHost = false;
     this.connected = false;
+    this.signalingState = 'idle';
+    this.linkState = 'idle';
+    this.rttMs = null;
+    this.pingIntervalMs = PING_INTERVAL_MS;
+    this.stallThresholdMs = STALL_THRESHOLD_MS;
+    this.livenessTimeoutMs = LIVENESS_TIMEOUT_MS;
     this._sessionId = 0;
+    this._sessionStarted = false;
     this._cancelPending = null;
     this._clearConnTimer = null;
+    this._detachPc = null;
+    this._terminateConn = null;
+    this._heartbeatTimer = null;
+    this._signalingReconnectTimer = null;
+    this._pendingPings = new Map();
+    this._pingSeq = 0;
+    this._lastPingSentAt = -Infinity;
+    this._lastHeardAt = 0;
+    this._now = () => (
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now()
+    );
     this.onMessage = null;
     this.onConnected = null;
     this.onDisconnect = null;
+    this.onSignalingStatus = null;
+    this.onLinkStatus = null;
+  }
+
+  _emitSignaling(state, message = '', extra = {}) {
+    this.signalingState = state;
+    if (this.onSignalingStatus) {
+      this.onSignalingStatus({ state, roomCode: this.roomCode, message, ...extra });
+    }
+  }
+
+  _emitLinkStatus(extra = {}) {
+    if (this.onLinkStatus) {
+      this.onLinkStatus({
+        state: this.linkState,
+        rttMs: this.rttMs,
+        connected: this.connected,
+        ...extra,
+      });
+    }
+  }
+
+  _clearHeartbeat() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    this._pendingPings.clear();
+    this._pingSeq = 0;
+    this._lastPingSentAt = -Infinity;
+    this._lastHeardAt = 0;
+  }
+
+  _clearSignalingReconnect() {
+    if (this._signalingReconnectTimer) {
+      clearTimeout(this._signalingReconnectTimer);
+      this._signalingReconnectTimer = null;
+    }
+  }
+
+  _clearPcListeners() {
+    if (this._detachPc) {
+      const detach = this._detachPc;
+      this._detachPc = null;
+      detach();
+    }
+  }
+
+  sendPingNow(now = this._now()) {
+    if (!this.connected || !this.conn || !this.conn.open) return false;
+    while (this._pendingPings.size >= MAX_PENDING_PINGS) {
+      const oldestKey = this._pendingPings.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._pendingPings.delete(oldestKey);
+    }
+    const seq = ++this._pingSeq;
+    this._pendingPings.set(seq, now);
+    this._lastPingSentAt = now;
+    const ok = this.send({ t: 'ping', sid: this._sessionId, seq });
+    if (!ok) {
+      this._pendingPings.delete(seq);
+    }
+    return ok;
+  }
+
+  tickLiveness(now = this._now()) {
+    if (!this.connected || !this.conn) return;
+    if (!this.conn.open) {
+      if (this._terminateConn) this._terminateConn('close');
+      return;
+    }
+    for (const [seq, sentAt] of this._pendingPings) {
+      if (now - sentAt > this.livenessTimeoutMs) {
+        this._pendingPings.delete(seq);
+      }
+    }
+    if (now - this._lastHeardAt >= this.livenessTimeoutMs) {
+      if (this._terminateConn) this._terminateConn('timeout');
+      return;
+    }
+    if (now - this._lastHeardAt >= this.stallThresholdMs && this.linkState !== 'stalled') {
+      this.linkState = 'stalled';
+      this.rttMs = null;
+      this._emitLinkStatus();
+    }
+    if (now - this._lastPingSentAt >= this.pingIntervalMs) {
+      this.sendPingNow(now);
+    }
   }
 
   _requirePeer() {
@@ -50,6 +163,8 @@ export class NetworkManager {
     this._requirePeer();
     const sessionId = ++this._sessionId;
     this.isHost = true;
+    this._sessionStarted = false;
+    this._emitSignaling('connecting', '正在创建房间...');
 
     return new Promise((resolve, reject) => {
       let attempts = 0;
@@ -77,26 +192,75 @@ export class NetworkManager {
         let settled = false;
 
         const onError = (err) => {
-          if (settled || sessionId !== this._sessionId) return;
-          if (err?.type === 'unavailable-id' && attempts < MAX_HOST_ATTEMPTS) {
+          if (sessionId !== this._sessionId || this.peer !== peer) return;
+          if (!settled) {
+            if (err?.type === 'unavailable-id' && attempts < MAX_HOST_ATTEMPTS) {
+              settled = true;
+              try { peer.destroy(); } catch {}
+              if (this.peer === peer) this.peer = null;
+              if (onStatus) onStatus(`房间码冲突，正在重试 (${attempts}/${MAX_HOST_ATTEMPTS})...`);
+              tryCreate();
+              return;
+            }
             settled = true;
-            try { peer.destroy(); } catch {}
-            if (this.peer === peer) this.peer = null;
-            if (onStatus) onStatus(`房间码冲突，正在重试 (${attempts}/${MAX_HOST_ATTEMPTS})...`);
-            tryCreate();
+            finish(err || new Error('创建房间失败'));
+            this.destroy();
             return;
           }
-          settled = true;
-          finish(err || new Error('创建房间失败'));
-          this.destroy();
+          if (!this._sessionStarted) {
+            const msg = '信令连接异常，请等待恢复或重新创建房间';
+            if (onStatus) onStatus(msg);
+            this._emitSignaling('offline', msg, { errorType: err?.type || '' });
+          }
         };
 
         peer.on('open', () => {
-          if (settled || sessionId !== this._sessionId) return;
-          settled = true;
-          this.roomCode = code;
-          if (onStatus) onStatus('等待对手加入...');
-          finish(null, code);
+          if (sessionId !== this._sessionId || this.peer !== peer) return;
+          if (!settled) {
+            settled = true;
+            this.roomCode = code;
+            this._clearSignalingReconnect();
+            if (onStatus) onStatus('等待对手加入...');
+            this._emitSignaling('online', '等待对手加入...', { recovered: false });
+            finish(null, code);
+          } else if (!this._sessionStarted) {
+            this._clearSignalingReconnect();
+            const msg = '信令连接已恢复，继续等待对手加入...';
+            if (onStatus) onStatus(msg);
+            this._emitSignaling('online', msg, { recovered: true });
+          }
+        });
+
+        peer.on('disconnected', () => {
+          if (!settled || sessionId !== this._sessionId || this.peer !== peer || this._sessionStarted) return;
+          const msg = '信令服务暂时离线，对手暂无法加入（等待重连或可重新创建房间）';
+          if (onStatus) onStatus(msg);
+          this._emitSignaling('offline', msg);
+          if (typeof peer.reconnect === 'function' && !peer.destroyed && !this._signalingReconnectTimer) {
+            this._signalingReconnectTimer = setTimeout(() => {
+              this._signalingReconnectTimer = null;
+              if (
+                sessionId !== this._sessionId
+                || this.peer !== peer
+                || this._sessionStarted
+                || peer.destroyed
+                || this.signalingState !== 'offline'
+              ) {
+                return;
+              }
+              try { peer.reconnect(); } catch {}
+            }, 2000);
+            this._signalingReconnectTimer?.unref?.();
+          }
+        });
+
+        peer.on('close', () => {
+          if (!settled || sessionId !== this._sessionId || this.peer !== peer || this._sessionStarted) return;
+          this._clearSignalingReconnect();
+          this.roomCode = '';
+          const msg = '信令通道已关闭，请重新创建房间或取消返回';
+          if (onStatus) onStatus(msg);
+          this._emitSignaling('closed', msg);
         });
 
         peer.on('connection', (conn) => {
@@ -104,7 +268,7 @@ export class NetworkManager {
             try { conn.close(); } catch {}
             return;
           }
-          if (this.conn) {
+          if (this.conn || this._sessionStarted) {
             try { conn.close(); } catch {}
             return;
           }
@@ -193,10 +357,27 @@ export class NetworkManager {
 
   _bindConn(conn, sessionId, alreadyOpen = false) {
     if (this._clearConnTimer) this._clearConnTimer();
+    this._clearPcListeners();
+    this._clearHeartbeat();
     this.conn = conn;
     this.connected = false;
+    this.rttMs = null;
     let disconnectFired = false;
     let timer = null;
+    const pc = conn?.peerConnection;
+    const onPcState = () => {
+      const state = pc?.connectionState;
+      const iceState = pc?.iceConnectionState;
+      if (state === 'failed' || state === 'closed' || iceState === 'failed' || iceState === 'closed') {
+        terminate('close');
+      }
+    };
+    const detachPc = () => {
+      if (pc && typeof pc.removeEventListener === 'function') {
+        pc.removeEventListener('connectionstatechange', onPcState);
+        pc.removeEventListener('iceconnectionstatechange', onPcState);
+      }
+    };
     const clearTimer = () => {
       clearTimeout(timer);
       if (this._clearConnTimer === clearTimer) this._clearConnTimer = null;
@@ -206,37 +387,89 @@ export class NetworkManager {
     const markOpen = () => {
       if (sessionId !== this._sessionId || this.conn !== conn || this.connected) return;
       clearTimer();
+      this._sessionStarted = true;
+      this._clearSignalingReconnect();
+      const now = this._now();
+      this._clearHeartbeat();
+      this._lastHeardAt = now;
+      this.rttMs = null;
       this.connected = true;
+      this.linkState = 'healthy';
+      if (pc && typeof pc.addEventListener === 'function') {
+        pc.addEventListener('connectionstatechange', onPcState);
+        pc.addEventListener('iceconnectionstatechange', onPcState);
+        this._detachPc = detachPc;
+      }
+      this._heartbeatTimer = setInterval(() => this.tickLiveness(), HEARTBEAT_TICK_MS);
+      this._heartbeatTimer?.unref?.();
+      this.sendPingNow(now);
+      this._emitLinkStatus();
       if (this.onConnected) this.onConnected();
     };
 
-    const handleDisconnect = () => {
+    const handleDisconnect = (reason = 'close') => {
       if (disconnectFired || sessionId !== this._sessionId || this.conn !== conn) return;
       disconnectFired = true;
       clearTimer();
+      this._clearPcListeners();
+      this._clearHeartbeat();
+      if (this._terminateConn === terminate) this._terminateConn = null;
       const wasConnected = this.connected;
       this.connected = false;
       this.conn = null;
-      if (wasConnected && this.onDisconnect) this.onDisconnect();
+      this.rttMs = null;
+      if (wasConnected) {
+        this.linkState = 'disconnected';
+        this._emitLinkStatus({ reason });
+        if (this.onDisconnect) this.onDisconnect({ reason });
+      }
     };
+
+    const terminate = (reason = 'close') => {
+      handleDisconnect(reason);
+      try { conn.close(); } catch {}
+    };
+    this._terminateConn = terminate;
 
     // Install all listeners before onConnected can synchronously send a message.
     conn.on('data', (data) => {
       if (sessionId !== this._sessionId || this.conn !== conn || !this.connected) return;
+      const now = this._now();
+      if (data && typeof data === 'object' && data.t === 'ping') {
+        if (!Number.isInteger(data.seq) || (typeof data.sid !== 'number' && typeof data.sid !== 'string')) {
+          return;
+        }
+        this.send({ t: 'pong', sid: data.sid, seq: data.seq });
+        return;
+      }
+      if (data && typeof data === 'object' && data.t === 'pong') {
+        if (data.sid !== sessionId || !Number.isInteger(data.seq) || !this._pendingPings.has(data.seq)) {
+          return;
+        }
+        const sentAt = this._pendingPings.get(data.seq);
+        for (const pendingSeq of this._pendingPings.keys()) {
+          if (pendingSeq <= data.seq) this._pendingPings.delete(pendingSeq);
+        }
+        const elapsed = now - sentAt;
+        if (!Number.isFinite(elapsed) || elapsed < 0) return;
+        this.rttMs = Math.round(elapsed);
+        this._lastHeardAt = now;
+        this.linkState = 'healthy';
+        this._emitLinkStatus();
+        return;
+      }
       if (this.onMessage) this.onMessage(data);
     });
-    conn.on('close', handleDisconnect);
+    conn.on('close', () => handleDisconnect('close'));
     conn.on('error', () => {
-      handleDisconnect();
-      try { conn.close(); } catch {}
+      terminate('close');
     });
     if (alreadyOpen) {
       markOpen();
     } else {
       conn.on('open', markOpen);
       timer = setTimeout(() => {
-        handleDisconnect();
-        try { conn.close(); } catch {}
+        terminate('timeout');
       }, JOIN_TIMEOUT_MS);
     }
   }
@@ -276,11 +509,19 @@ export class NetworkManager {
 
   destroy() {
     this._sessionId += 1;
+    this._sessionStarted = false;
+    this._clearSignalingReconnect();
+    this._clearPcListeners();
+    this._clearHeartbeat();
+    this._terminateConn = null;
     const cancelPending = this._cancelPending;
     this._cancelPending = null;
     if (cancelPending) cancelPending();
     if (this._clearConnTimer) this._clearConnTimer();
     this.connected = false;
+    this.rttMs = null;
+    this.linkState = 'idle';
+    this.signalingState = 'idle';
     this.roomCode = '';
     if (this.conn) {
       try { this.conn.close(); } catch {}
