@@ -1,0 +1,30 @@
+# 项目文档与开发规范
+AGENTS.md
+README.md
+REVIEW.md
+*.local.md
+
+# 自动化测试
+tests/
+tests/**
+
+# Git 与部署配置
+.git/
+.gitignore
+.github/
+.assetsignore
+
+# 开发工具
+node_modules/
+.wrangler/
+.vscode/
+.codex/
+.claude/
+.antigravity/
+
+# 环境变量与密钥
+.env
+.env.*
+.dev.vars
+*.pem
+*.key
