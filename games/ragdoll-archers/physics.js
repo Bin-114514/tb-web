@@ -2818,7 +2818,7 @@ export class PhysicsWorld {
         }
       }
       for (const b of chainBombs) {
-        this._triggerExplosion(b.x, b.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, depth + 1, { upForce: -0.018, stunMax: 0.5 });
+        this._triggerExplosion(b.x, b.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, depth + 1, { upForce: -0.018, stunMax: 0.5, ownerId: b.ownerId });
       }
     }
     if (depth === 0 && !this._inStep) {
@@ -3040,10 +3040,10 @@ export class PhysicsWorld {
       const ay = arrow.body.position.y;
 
       // 1a. Boss #2 Tower Shield segment sweep check (blocks regular/tactical arrows cleanly even at high speed)
-      if (this.winner === -1 && !arrow.deflected && arrow.life > 0.02) {
+      if (this.winner === -1 && (!arrow.deflected || arrow.deflectCooldown <= 0) && arrow.life > 0.02) {
         let hitShield = false;
         for (const defender of this.archers) {
-          if (defender.id === arrow.ownerId || !defender.alive || !defender.shieldBody || defender.shieldHp <= 0) continue;
+          if ((defender.id === arrow.ownerId && !arrow.deflected) || !defender.alive || !defender.shieldBody || defender.shieldHp <= 0) continue;
           const sh = this._shieldSegment(defender);
           if (!sh) continue;
           const d = distSegmentToSegment(arrow.prevX, arrow.prevY, ax, ay, sh.x1, sh.y1, sh.x2, sh.y2);
@@ -3256,7 +3256,7 @@ export class PhysicsWorld {
         // Burn enemies (or Boss #2 Tower Shield) touching beams
         if (this.winner === -1 && arrow.laserCooldown <= 0) {
           for (const foe of this.archers) {
-            if (foe.id === arrow.ownerId || !foe.alive) continue;
+            if ((foe.id === arrow.ownerId && !arrow.deflected) || !foe.alive) continue;
             if (foe.shieldBody && foe.shieldHp > 0) {
               const ds = distPointToSegment(foe.shieldBody.position.x, foe.shieldBody.position.y, lx1, ly1, lx2, ly2);
               if (ds < 32 * foe.scale) {
@@ -3324,7 +3324,7 @@ export class PhysicsWorld {
           const d = distPointToSegment(ap.x, ap.y, lx1, ly1, lx2, ly2);
           if (d < 26) {
             this.apples.splice(j, 1);
-            this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5 });
+            this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5, ownerId: ap.ownerId });
           }
         }
 
@@ -3361,10 +3361,11 @@ export class PhysicsWorld {
     return WORLD_W * 0.5 + (Math.random() - 0.5) * 90;
   }
 
-  _spawnAerialBomb(x) {
+  _spawnAerialBomb(x, ownerId) {
     this.apples.push({
       id: this.nextPickupId++,
       type: 'bomb',
+      ownerId,
       x,
       y: -28,
       vx: (Math.random() - 0.5) * 32,
@@ -3432,7 +3433,7 @@ export class PhysicsWorld {
         if (dx * dx + dy * dy < PICKUP_RADIUS * PICKUP_RADIUS) {
           if (ap.type === 'bomb') {
             this.apples.splice(i, 1);
-            this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5 });
+            this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5, ownerId: ap.ownerId });
             detonated = true;
             break;
           }
@@ -3455,104 +3456,106 @@ export class PhysicsWorld {
       }
     }
 
-    for (const arrow of this.flyingArrows) {
-      if (arrow.removed) continue;
-      for (let i = this.apples.length - 1; i >= 0; i--) {
-        const ap = this.apples[i];
-        const d = distPointToSegment(
-          ap.x,
-          ap.y,
-          arrow.prevX,
-          arrow.prevY,
-          arrow.body.position.x,
-          arrow.body.position.y
-        );
-        if (d <= 24) {
-          this.apples.splice(i, 1);
-          if (ap.type === 'bomb') {
-            this._removeFlyingArrow(arrow);
-            this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5 });
-            break;
-          }
-          const owner = this._getArcherById(arrow.ownerId);
-          let healAmt = 0;
-          let stamAmt = 0;
-          let gotExtraLife = false;
-          let goldAmt = 0;
-          if (owner && owner.alive) {
-            if (isSolo && owner.id === 0) {
-              if (ap.type === 'red_apple') {
-                healAmt = calcSoloAppleHeal(owner.stats.maxHp);
-                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
-              } else if (ap.type === 'green_apple') {
-                stamAmt = SOLO_GREEN_STAMINA;
-                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
-              } else if (ap.type === 'gold_apple') {
-                healAmt = calcSoloAppleHeal(owner.stats.maxHp);
-                stamAmt = SOLO_GREEN_STAMINA;
-                goldAmt = SOLO_GOLD_APPLE_GOLD;
-                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
-                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
-              } else if (ap.type === 'wing_apple') {
-                healAmt = SOLO_WING_HP;
-                stamAmt = SOLO_WING_STAMINA;
-                goldAmt = SOLO_WING_GOLD;
-                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
-                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
-                owner.exhaustedLock = 0;
-                if ((owner.extraLives || 0) < MAX_EXTRA_LIVES) {
-                  owner.extraLives = (owner.extraLives || 0) + 1;
-                  this.playerExtraLives = owner.extraLives;
-                  gotExtraLife = true;
+    if (this.winner === -1) {
+      for (const arrow of this.flyingArrows) {
+        if (arrow.removed) continue;
+        for (let i = this.apples.length - 1; i >= 0; i--) {
+          const ap = this.apples[i];
+          const d = distPointToSegment(
+            ap.x,
+            ap.y,
+            arrow.prevX,
+            arrow.prevY,
+            arrow.body.position.x,
+            arrow.body.position.y
+          );
+          if (d <= 24) {
+            this.apples.splice(i, 1);
+            if (ap.type === 'bomb') {
+              this._removeFlyingArrow(arrow);
+              this._triggerExplosion(ap.x, ap.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, 0, { upForce: -0.018, stunMax: 0.5, ownerId: ap.ownerId });
+              break;
+            }
+            const owner = this._getArcherById(arrow.ownerId);
+            let healAmt = 0;
+            let stamAmt = 0;
+            let gotExtraLife = false;
+            let goldAmt = 0;
+            if (owner && owner.alive) {
+              if (isSolo && owner.id === 0) {
+                if (ap.type === 'red_apple') {
+                  healAmt = calcSoloAppleHeal(owner.stats.maxHp);
+                  owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
+                } else if (ap.type === 'green_apple') {
+                  stamAmt = SOLO_GREEN_STAMINA;
+                  owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
+                } else if (ap.type === 'gold_apple') {
+                  healAmt = calcSoloAppleHeal(owner.stats.maxHp);
+                  stamAmt = SOLO_GREEN_STAMINA;
+                  goldAmt = SOLO_GOLD_APPLE_GOLD;
+                  owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
+                  owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
+                } else if (ap.type === 'wing_apple') {
+                  healAmt = SOLO_WING_HP;
+                  stamAmt = SOLO_WING_STAMINA;
+                  goldAmt = SOLO_WING_GOLD;
+                  owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + healAmt) * 10) / 10);
+                  owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + stamAmt) * 10) / 10);
+                  owner.exhaustedLock = 0;
+                  if ((owner.extraLives || 0) < MAX_EXTRA_LIVES) {
+                    owner.extraLives = (owner.extraLives || 0) + 1;
+                    this.playerExtraLives = owner.extraLives;
+                    gotExtraLife = true;
+                  }
+                }
+              } else {
+                // PvP (and enemy hits) keep exact baseline apple values
+                if (ap.type === 'red_apple') {
+                  healAmt = 30;
+                  owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
+                } else if (ap.type === 'green_apple') {
+                  stamAmt = 30;
+                  owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
+                } else if (ap.type === 'gold_apple') {
+                  healAmt = 30;
+                  stamAmt = 30;
+                  goldAmt = 10;
+                  owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
+                  owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
+                } else if (ap.type === 'wing_apple') {
+                  healAmt = 60;
+                  stamAmt = owner.stats.maxStamina;
+                  goldAmt = 10;
+                  owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 60) * 10) / 10);
+                  owner.stamina = owner.stats.maxStamina;
+                  owner.exhaustedLock = 0;
                 }
               }
-            } else {
-              // PvP (and enemy hits) keep exact baseline apple values
-              if (ap.type === 'red_apple') {
-                healAmt = 30;
-                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
-              } else if (ap.type === 'green_apple') {
-                stamAmt = 30;
-                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
-              } else if (ap.type === 'gold_apple') {
-                healAmt = 30;
-                stamAmt = 30;
-                goldAmt = 10;
-                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 30) * 10) / 10);
-                owner.stamina = Math.min(owner.stats.maxStamina, Math.round((owner.stamina + 30) * 10) / 10);
-              } else if (ap.type === 'wing_apple') {
-                healAmt = 60;
-                stamAmt = owner.stats.maxStamina;
-                goldAmt = 10;
-                owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + 60) * 10) / 10);
-                owner.stamina = owner.stats.maxStamina;
-                owner.exhaustedLock = 0;
-              }
             }
-          }
-          this.events.push({
-            e: 'apple',
-            p: arrow.ownerId,
-            kind: ap.type,
-            heal: healAmt,
-            stam: stamAmt,
-            extraLife: gotExtraLife,
-            lives: owner?.id === 0 ? (owner.extraLives || 0) : 0,
-            x: Math.round(ap.x),
-            y: Math.round(ap.y),
-          });
-          if (goldAmt > 0 && (!isSolo || arrow.ownerId === 0)) {
-            const finalGold = isSolo && this.soloPreset === 'baby'
-              ? Math.round(goldAmt * BABY_GOLD_MULT)
-              : goldAmt;
             this.events.push({
-              e: 'gold_gain',
+              e: 'apple',
               p: arrow.ownerId,
-              amt: finalGold,
-              reason: ap.type,
+              kind: ap.type,
+              heal: healAmt,
+              stam: stamAmt,
+              extraLife: gotExtraLife,
+              lives: owner?.id === 0 ? (owner.extraLives || 0) : 0,
               x: Math.round(ap.x),
-              y: Math.round(Math.min(ap.y, WORLD_H - 70)),
+              y: Math.round(ap.y),
             });
+            if (goldAmt > 0 && (!isSolo || arrow.ownerId === 0)) {
+              const finalGold = isSolo && this.soloPreset === 'baby'
+                ? Math.round(goldAmt * BABY_GOLD_MULT)
+                : goldAmt;
+              this.events.push({
+                e: 'gold_gain',
+                p: arrow.ownerId,
+                amt: finalGold,
+                reason: ap.type,
+                x: Math.round(ap.x),
+                y: Math.round(Math.min(ap.y, WORLD_H - 70)),
+              });
+            }
           }
         }
       }
@@ -3583,8 +3586,8 @@ export class PhysicsWorld {
           ai.bombSummonTimer = me.bossSpec.bombSummonInterval;
           const bx1 = 220 + Math.random() * 300;
           const bx2 = 560 + Math.random() * 320;
-          this._spawnAerialBomb(bx1);
-          this._spawnAerialBomb(bx2);
+          this._spawnAerialBomb(bx1, me.id);
+          this._spawnAerialBomb(bx2, me.id);
           this.events.push({
             e: 'boss_summon',
             bossKey: 'pyro',

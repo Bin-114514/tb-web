@@ -2688,7 +2688,7 @@ html, body {
   }
 }
 
-@media (max-width: 640px) and (orientation: portrait) {
+@media (max-width: 640px) {
   .touch-controls:not(.hidden) {
     flex-direction: row;
     bottom: calc(max(8px, env(safe-area-inset-bottom)) + var(--touch-controls-portrait-offset, 176px));
@@ -2701,6 +2701,14 @@ html, body {
 
 /* Keep the quiver between the two meters on short, narrow phones. */
 @media (orientation: landscape) and (min-width: 520px) and (max-width: 700px) {
+  .touch-controls:not(.hidden) {
+    flex-direction: column;
+    bottom: calc(max(6px, env(safe-area-inset-bottom)) + 108px);
+  }
+  .touch-btn {
+    width: 62px;
+    height: 42px;
+  }
   .hud {
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     gap: 4px;
@@ -2713,7 +2721,8 @@ html, body {
   }
   .dock-slot { width: 42px; height: 44px; }
   .player-hud { min-width: 0; padding: 4px; }
-  .equip-strip { flex-wrap: wrap; }
+  .equip-strip { flex-wrap: wrap; max-height: 26px; overflow: hidden; }
+  .equip-mini { width: 12px; height: 12px; }
   .equip-mini:not(.owned) { display: none; }
 }
 

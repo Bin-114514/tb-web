@@ -195,6 +195,7 @@ export class GameRenderer {
     this.particles = [];
     this.texts = [];
     this.banner = null;
+    this.bossHudBottom = null;
     this.electricArcs = [];
     this.vampOrbs = [];
     this.trails = new Map();
@@ -270,6 +271,21 @@ export class GameRenderer {
       offsetX: (w - WORLD_W * scale) * 0.5,
       offsetY: (h - WORLD_H * scale) * 0.5,
     };
+    this.refreshBossHudOffset(null, rect.top);
+  }
+
+  refreshBossHudOffset(hudEl = null, canvasTop = null) {
+    const hud = hudEl || (typeof document !== 'undefined' ? document.getElementById('bossHudBar') : null);
+    if (!hud || hud.classList?.contains('hidden') || typeof hud.getBoundingClientRect !== 'function') {
+      this.bossHudBottom = null;
+      return null;
+    }
+    const cTop = typeof canvasTop === 'number'
+      ? canvasTop
+      : (typeof this.canvas?.getBoundingClientRect === 'function' ? this.canvas.getBoundingClientRect().top : NaN);
+    const bottom = hud.getBoundingClientRect().bottom - cTop;
+    this.bossHudBottom = Number.isFinite(bottom) && bottom > 0 ? bottom : null;
+    return this.bossHudBottom;
   }
 
   clientToWorld(clientX, clientY) {
@@ -350,6 +366,7 @@ export class GameRenderer {
     this.particles = [];
     this.texts = [];
     this.banner = null;
+    this.bossHudBottom = null;
     this.electricArcs = [];
     this.vampOrbs = [];
     this.trails.clear();
@@ -947,6 +964,7 @@ export class GameRenderer {
             life: 2.2,
             maxLife: 2.2,
           };
+          this.refreshBossHudOffset();
           this._addShake(9);
           break;
         }
@@ -3220,14 +3238,10 @@ export class GameRenderer {
       ctx.globalAlpha = Math.min(1, a * 1.45);
       ctx.save();
       let bannerY = this.banner.y;
-      if (this.banner.bossKey) {
+      if (this.banner.bossKey && this.bossHudBottom !== null) {
         // Keep the entrance title below the DOM health bar even during camera shake.
-        const hud = document.getElementById('bossHudBar');
-        if (hud && !hud.classList.contains('hidden')) {
-          const bottom = hud.getBoundingClientRect().bottom - this.canvas.getBoundingClientRect().top;
-          const transform = ctx.getTransform();
-          bannerY = Math.max(bannerY, ((bottom + 6) * this.view.dpr - transform.f) / transform.d + 34 * pop);
-        }
+        const transform = ctx.getTransform();
+        bannerY = Math.max(bannerY, ((this.bossHudBottom + 6) * this.view.dpr - transform.f) / transform.d + 34 * pop);
       }
       ctx.translate(this.banner.x, bannerY);
       ctx.scale(pop, pop);

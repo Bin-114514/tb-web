@@ -1007,3 +1007,271 @@ test('handleEventsForAudioAndVFX plays vampire SFX only for positive 0.1-precisi
   assert.equal(calls.zeroCalls, 0);
   assert.equal(calls.totalCalls, 1);
 });
+
+test('PvP rematch resets activeSlot, crouch, and client input diff baseline (#2)', async () => {
+  // Host resetMatchHost clears activeSlot and crouch unconditionally
+  const host = await loadGame();
+  const hostRes = host.run(`
+    startHostMatch();
+    closeShopAndStartRoundHost();
+    activeSlot = 4;
+    world.selectArrowSlot(0, 4);
+    keyCrouchHeld = true;
+    touchCrouchPointers.add(7);
+    syncCrouch();
+    world.scores[0] = 2;
+    world._finishRound(0, 'win');
+    resetMatchHost();
+    ({
+      activeSlot,
+      selectedSlot0: world.selectedSlots[0],
+      crouch: keys.crouch,
+      keyCrouchHeld,
+      touchPtrs: touchCrouchPointers.size,
+    });
+  `);
+  assert.deepEqual({ ...hostRes }, {
+    activeSlot: 0,
+    selectedSlot0: 0,
+    crouch: false,
+    keyCrouchHeld: false,
+    touchPtrs: 0,
+  });
+
+  // Client reset clears activeSlot, crouch, lastSent* before any post-reset sendClientInput
+  const client = await loadGame();
+  const clientRes = client.run(`
+    const sentInputs = [];
+    net.sendInput = (msg) => sentInputs.push(msg);
+    const snap = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [], at: 'default' }, { hp: 100, st: 100, al: 1, gd: 45, eq: [], at: 'default' }],
+    };
+    net.onMessage({ t: 'init', snap });
+    activeSlot = 3;
+    lastSentAim = true;
+    lastSentCrouch = true;
+    lastSentSlot = 3;
+    keyCrouchHeld = true;
+    touchCrouchPointers.add(9);
+    syncCrouch();
+    sentInputs.length = 0;
+    net.onMessage({ t: 'reset', snap });
+    const afterReset = {
+      activeSlot,
+      crouch: keys.crouch,
+      keyCrouchHeld,
+      touchPtrs: touchCrouchPointers.size,
+      lastSentAim,
+      lastSentCrouch,
+      lastSentSlot,
+      sentDuringReset: [...sentInputs],
+    };
+    sendClientInput(true);
+    ({ afterReset, firstInput: sentInputs.at(-1) });
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(clientRes.afterReset)), {
+    activeSlot: 0,
+    crouch: false,
+    keyCrouchHeld: false,
+    touchPtrs: 0,
+    lastSentAim: false,
+    lastSentCrouch: false,
+    lastSentSlot: 0,
+    sentDuringReset: [{ crouch: false, aim: false, ang: 0, pwr: 0, slot: 0 }],
+  });
+  assert.equal(clientRes.firstInput.crouch, false);
+  assert.equal(clientRes.firstInput.aim, false);
+  assert.equal(clientRes.firstInput.slot, 0);
+});
+
+test('client PvP countdown freeze deducts elapsed time without jumping back or double-deducting (#5)', async () => {
+  const client = await loadGame();
+  const res = client.run(`
+    let fakeNow = 1000;
+    performance.now = () => fakeNow;
+    const snap = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }],
+    };
+    net.rttMs = 0;
+    net.onMessage({ t: 'init', snap });
+    net.onMessage({ t: 'round_countdown', remMs: 2600, paused: false, snap });
+    const afterInitMs = clientCountdownRemMs;
+    const afterInitNum = ui.pvpCountdownNumber.textContent;
+
+    // 900ms elapse -> client freezes on link stall (1700ms left -> shows "2")
+    fakeNow = 1900;
+    net.linkState = 'stalled';
+    net.onLinkStatus({ state: 'stalled', rttMs: null, connected: true });
+    const frozenMs = clientCountdownRemMs;
+    const frozenNum = ui.pvpCountdownNumber.textContent;
+
+    // 5000ms pass while frozen -> remaining stays clamped at 1700ms ("2")
+    fakeNow = 6900;
+    const stillFrozenNum = (() => { frame(fakeNow); return ui.pvpCountdownNumber.textContent; })();
+    const stillFrozenMs = clientCountdownRemMs;
+
+    // Recover -> stays "2", syncedAt resets to 6900
+    net.linkState = 'healthy';
+    net.onLinkStatus({ state: 'healthy', rttMs: 0, connected: true });
+    const resumeNum = ui.pvpCountdownNumber.textContent;
+    const resumeMs = clientCountdownRemMs;
+
+    // 800ms after resume -> est ~900ms -> shows "1"
+    fakeNow = 7700;
+    frame(fakeNow);
+    const afterResumeTickNum = ui.pvpCountdownNumber.textContent;
+
+    // Already host-paused countdown must NOT double-deduct on local stall
+    net.onMessage({ t: 'round_countdown', remMs: 2400, paused: true, snap });
+    fakeNow = 9000;
+    net.linkState = 'stalled';
+    net.onLinkStatus({ state: 'stalled', rttMs: null, connected: true });
+    const pausedNoDoubleDeductMs = clientCountdownRemMs;
+
+    ({
+      afterInitMs, afterInitNum,
+      frozenMs, frozenNum,
+      stillFrozenNum, stillFrozenMs,
+      resumeNum, resumeMs,
+      afterResumeTickNum,
+      pausedNoDoubleDeductMs,
+    });
+  `);
+
+  assert.equal(res.afterInitMs, 2600);
+  assert.equal(res.afterInitNum, '3');
+  assert.equal(res.frozenMs, 1700);
+  assert.equal(res.frozenNum, '2');
+  assert.equal(res.stillFrozenMs, 1700);
+  assert.equal(res.stillFrozenNum, '2');
+  assert.equal(res.resumeMs, 1700);
+  assert.equal(res.resumeNum, '2');
+  assert.equal(res.afterResumeTickNum, '1');
+  assert.equal(res.pausedNoDoubleDeductMs, 2400);
+});
+
+test('client sends hello once and host enforces hello idempotency across match and reconnect (#7)', async () => {
+  // Client sends exactly one hello across onConnected + init
+  const client = await loadGame();
+  const sentHellos = client.run(`
+    const hellos = [];
+    net.isHost = false;
+    net.send = (msg) => { if (msg?.t === 'hello') hellos.push(msg); };
+    net.onConnected();
+    const snap = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }],
+    };
+    net.onMessage({ t: 'init', snap });
+    hellos.length;
+  `);
+  assert.equal(sentHellos, 1);
+
+  // Host applies first hello after startHostMatch and ignores duplicate hello (no setLoadout re-roll)
+  const host1 = await loadGame();
+  const res1 = host1.run(`
+    net.isHost = true;
+    startHostMatch();
+    let setCalls = 0;
+    const orig = world.setLoadout.bind(world);
+    world.setLoadout = (...args) => { setCalls += 1; return orig(...args); };
+    net.onMessage({ t: 'hello', randomMode: true, loadout: ['axe', 'axe', 'axe', 'axe', 'axe', 'axe'] });
+    const firstArrow = world.archers[1].arrowType;
+    const firstRandom = world.randomModes[1];
+    net.onMessage({ t: 'hello', randomMode: false, loadout: ['mace', 'mace', 'mace', 'mace', 'mace', 'mace'] });
+    const afterDupArrow = world.archers[1].arrowType;
+    const afterDupRandom = world.randomModes[1];
+    const afterDupLoadout0 = world.loadouts[1][0];
+    // returnToLobby resets idempotency so a new room accepts the next client's hello
+    returnToLobby();
+    net.isHost = true;
+    startHostMatch();
+    net.onMessage({ t: 'hello', randomMode: false, loadout: ['mace', 'mace', 'mace', 'mace', 'mace', 'mace'] });
+    ({
+      setCalls,
+      firstArrow,
+      firstRandom,
+      afterDupArrow,
+      afterDupRandom,
+      afterDupLoadout0,
+      newRoomLoadout0: world.loadouts[1][0],
+      newRoomRandom: world.randomModes[1],
+    });
+  `);
+  assert.equal(res1.setCalls, 1);
+  assert.equal(res1.firstRandom, true);
+  assert.equal(res1.afterDupRandom, true);
+  assert.equal(res1.afterDupArrow, res1.firstArrow);
+  assert.equal(res1.afterDupLoadout0, 'axe');
+  assert.equal(res1.newRoomLoadout0, 'mace');
+  assert.equal(res1.newRoomRandom, false);
+
+  // Host receiving hello BEFORE startHostMatch ignores late duplicate hello after startHostMatch
+  const host2 = await loadGame();
+  const res2 = host2.run(`
+    net.isHost = true;
+    net.onMessage({ t: 'hello', randomMode: true, loadout: ['axe', 'axe', 'axe', 'axe', 'axe', 'axe'] });
+    net.onMessage({ t: 'hello', randomMode: false, loadout: ['mace', 'mace', 'mace', 'mace', 'mace', 'mace'] });
+    startHostMatch();
+    let lateSetCalls = 0;
+    const orig = world.setLoadout.bind(world);
+    world.setLoadout = (...args) => { lateSetCalls += 1; return orig(...args); };
+    net.onMessage({ t: 'hello', randomMode: false, loadout: ['mace', 'mace', 'mace', 'mace', 'mace', 'mace'] });
+    ({
+      lateSetCalls,
+      loadout0: world.loadouts[1][0],
+      random1: world.randomModes[1],
+    });
+  `);
+  assert.equal(res2.lateSetCalls, 0);
+  assert.equal(res2.loadout0, 'axe');
+  assert.equal(res2.random1, true);
+});
+
+test('applyClientSnapshot clones first snapshot once and strips ev without mutating caller input (#10 lightweight)', async () => {
+  const game = await loadGame();
+  const res = game.run(`
+    const handled = [];
+    handleEventsForAudioAndVFX = (ev) => handled.push(ev);
+    let parseCalls = 0;
+    const origParse = JSON.parse;
+    JSON.parse = (...args) => { parseCalls += 1; return origParse(...args); };
+    const snap1 = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }],
+      ev: [{ e: 'hit', p: 1, dmg: 12, x: 500, y: 300 }],
+    };
+    const snap2 = {
+      ...snap1,
+      ev: [{ e: 'hit', p: 0, dmg: 8, x: 200, y: 300 }],
+    };
+    let firstParseCalls = 0;
+    try {
+      applyClientSnapshot(snap1);
+      firstParseCalls = parseCalls;
+      applyClientSnapshot(snap2);
+    } finally {
+      JSON.parse = origParse;
+    }
+    ({
+      firstParseCalls,
+      totalParseCalls: parseCalls,
+      prevHasEv: 'ev' in prevSnap,
+      currHasEv: 'ev' in currSnap,
+      callerStillHasEv: Array.isArray(snap1.ev) && snap1.ev.length === 1 && Array.isArray(snap2.ev) && snap2.ev.length === 1,
+      handledCount: handled.length,
+      handledFirstEvent: handled[0]?.[0]?.dmg,
+      handledSecondEvent: handled[1]?.[0]?.dmg,
+    });
+  `);
+  assert.equal(res.firstParseCalls, 1);
+  assert.equal(res.totalParseCalls, 2);
+  assert.equal(res.prevHasEv, false);
+  assert.equal(res.currHasEv, false);
+  assert.equal(res.callerStillHasEv, true);
+  assert.equal(res.handledCount, 2);
+  assert.equal(res.handledFirstEvent, 12);
+  assert.equal(res.handledSecondEvent, 8);
+});

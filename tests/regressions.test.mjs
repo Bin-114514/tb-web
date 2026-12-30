@@ -1015,3 +1015,257 @@ test('vampire heal feedback uses actual 0.1-precision HP delta with no phantom h
     assert.equal(r.texts.length, 0);
   }
 });
+
+test('settled PvP round and cleared Solo wave block flying arrow pickups while keeping fall cleanup (#3)', () => {
+  // Solo cleared wave: no heal, no gold_gain, no extra life, no apple event; falling + abyss prune still run
+  {
+    const w = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+    const p0 = w.archers[0];
+    const enemy = w.archers.find((a) => a.id !== 0);
+    p0.hp = 40;
+    w._applyDamage(enemy, 9999, 800, 400, 'arrow');
+    assert.equal(w.winner, 0);
+    w.drainEvents();
+    w.apples = [
+      { id: 1, type: 'red_apple', x: 500, y: 300, vx: 0, vy: 20, ay: 100, lr: 1 },
+      { id: 2, type: 'gold_apple', x: 500, y: 300, vx: 0, vy: 20, ay: 100, lr: 1 },
+      { id: 3, type: 'wing_apple', x: 500, y: 300, vx: 0, vy: 20, ay: 100, lr: 1 },
+      { id: 4, type: 'red_apple', x: 500, y: 1200, vx: 0, vy: 100, ay: 100, lr: 1 },
+    ];
+    w._spawnArrow(p0, 480, 300, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    ar.prevX = 480;
+    ar.prevY = 300;
+    globalThis.Matter.Body.setPosition(ar.body, { x: 520, y: 300 });
+    w._updatePickups(0.1);
+    const evs = w.drainEvents();
+    assert.equal(p0.hp, 40);
+    assert.equal(p0.extraLives || 0, 0);
+    assert.equal(evs.filter((e) => e.e === 'apple' || e.e === 'gold_gain').length, 0);
+    assert.equal(w.apples.some((a) => a.id === 4), false); // abyss pruned
+    assert.equal(w.apples.filter((a) => a.id <= 3).length, 3);
+    assert.ok(w.apples.find((a) => a.id === 1).y > 300); // still falls
+  }
+
+  // PvP settled round
+  {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const [p0] = w.archers;
+    p0.hp = 50;
+    w._finishRound(0, 'win');
+    w.drainEvents();
+    w.apples = [
+      { id: 10, type: 'gold_apple', x: 500, y: 300, vx: 0, vy: 20, ay: 100, lr: 1 },
+    ];
+    w._spawnArrow(p0, 480, 300, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    ar.prevX = 480;
+    ar.prevY = 300;
+    globalThis.Matter.Body.setPosition(ar.body, { x: 520, y: 300 });
+    w._updatePickups(0.1);
+    const evs = w.drainEvents();
+    assert.equal(p0.hp, 50);
+    assert.equal(evs.filter((e) => e.e === 'apple' || e.e === 'gold_gain').length, 0);
+    assert.equal(w.apples.length, 1);
+  }
+});
+
+test('Pyro Fiend summoned bombs propagate ownerId for Baby multiplier and friendly_fire across all 3 detonation paths (#8)', () => {
+  const setupWave25 = () => {
+    const w = new PhysicsWorld({ mode: 'solo', soloPreset: 'baby', arenaIndex: 0 });
+    w.jumpToWave(25);
+    const boss = w.archers.find((a) => a.bossKey === 'pyro');
+    assert.ok(boss);
+    return { w, p0: w.archers[0], boss };
+  };
+
+  // Summoned bombs carry boss.id while natural aerial bombs stay undefined
+  {
+    const { w, boss } = setupWave25();
+    w.apples = [];
+    const ai = w.aiById.get(boss.id);
+    ai.bombSummonTimer = 0;
+    w._updateAI(1 / 60);
+    assert.equal(w.apples.length, 2);
+    assert.ok(w.apples.every((ap) => ap.type === 'bomb' && ap.ownerId === boss.id));
+
+    w.apples = [];
+    w.pickupTimer = 0;
+    const origRand = Math.random;
+    Math.random = () => 0.99;
+    try { w._updatePickups(1 / 60); } finally { Math.random = origRand; }
+    assert.equal(w.apples[0].ownerId, undefined);
+  }
+
+  const measureExplosionOnP0 = (ownerId) => {
+    const { w, p0 } = setupWave25();
+    p0.hp = 200;
+    p0.stats.maxHp = 200;
+    w.apples = [{ id: 1, type: 'bomb', ownerId, x: p0.parts.torso.position.x, y: p0.parts.torso.position.y, vx: 0, vy: 50, ay: 0, lr: 1 }];
+    w._spawnArrow(p0, p0.parts.torso.position.x - 10, p0.parts.torso.position.y, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    ar.prevX = p0.parts.torso.position.x - 10;
+    ar.prevY = p0.parts.torso.position.y;
+    globalThis.Matter.Body.setPosition(ar.body, { x: p0.parts.torso.position.x + 10, y: p0.parts.torso.position.y });
+    w._updatePickups(1 / 60);
+    return 200 - p0.hp;
+  };
+
+  // Baby mode 0.70x damage applies to Boss-summoned bombs vs neutral bombs
+  const neutralDmg = measureExplosionOnP0(undefined);
+  const bossDmg = measureExplosionOnP0(99);
+  assert.ok(neutralDmg > 0);
+  assert.ok(Math.abs(bossDmg / neutralDmg - 0.7) < 0.02, `expected ~0.70x ratio, got ${bossDmg}/${neutralDmg}`);
+
+  // All 3 detonation paths propagate ownerId -> emit friendly_fire on co-present minion
+  const addMinionAt = (w, x, y) => {
+    const minion = w._createArcher(777, x, y, -1, { hp: 200, isBoss: false });
+    w.archers.push(minion);
+    return minion;
+  };
+
+  // Path 1: platform collision
+  {
+    const { w, boss } = setupWave25();
+    const plat = (w.wavePlatforms || w.arena.platforms).find((p) => p.kind !== 'wall' && !p.isParapet);
+    const minion = addMinionAt(w, plat.x, plat.y - 30);
+    minion.hp = 200;
+    w.apples = [{ id: 1, type: 'bomb', ownerId: boss.id, x: plat.x, y: plat.y, vx: 0, vy: 50, ay: 0, lr: 1 }];
+    w.drainEvents();
+    w._updatePickups(1 / 60);
+    const ff = w.drainEvents().filter((e) => e.e === 'friendly_fire');
+    assert.equal(ff.length, 1);
+    assert.equal(ff[0].shooter, boss.id);
+    assert.equal(ff[0].target, minion.id);
+  }
+
+  // Path 2: arrow detonation
+  {
+    const { w, p0, boss } = setupWave25();
+    const minion = addMinionAt(w, 640, 260);
+    minion.hp = 200;
+    w.apples = [{ id: 2, type: 'bomb', ownerId: boss.id, x: 640, y: 260, vx: 0, vy: 0, ay: 0, lr: 1 }];
+    w._spawnArrow(p0, 620, 260, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    ar.prevX = 620;
+    ar.prevY = 260;
+    globalThis.Matter.Body.setPosition(ar.body, { x: 660, y: 260 });
+    w.drainEvents();
+    w._updatePickups(1 / 60);
+    const ff = w.drainEvents().filter((e) => e.e === 'friendly_fire');
+    assert.equal(ff.length, 1);
+    assert.equal(ff[0].shooter, boss.id);
+    assert.equal(ff[0].target, minion.id);
+  }
+
+  // Path 3: laser beam detonation
+  {
+    const { w, p0, boss } = setupWave25();
+    const minion = addMinionAt(w, 640, 260);
+    minion.hp = 200;
+    w.apples = [{ id: 3, type: 'bomb', ownerId: boss.id, x: 640, y: 260, vx: 0, vy: 0, ay: 0, lr: 1 }];
+    w._spawnArrow(p0, 640, 260, 0, 10, 'laser', false, { draw: 1, baseDamage: 17 });
+    const ar = w.flyingArrows[0];
+    ar.spin = 0;
+    ar.laserCooldown = 1; // focus on bomb detonation
+    w.drainEvents();
+    w._updateSpecialFlyingArrows(1 / 60);
+    const ff = w.drainEvents().filter((e) => e.e === 'friendly_fire');
+    assert.equal(ff.length, 1);
+    assert.equal(ff[0].shooter, boss.id);
+    assert.equal(ff[0].target, minion.id);
+  }
+});
+
+test('deflected laser arrows burn original shooter and deflected arrows sweep into tower shield (#9)', () => {
+  // Laser burn immunity before deflection, self-burn after deflection
+  {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const [p0] = w.archers;
+    w._spawnArrow(p0, p0.parts.torso.position.x, p0.parts.torso.position.y, 0, 10, 'laser', false, { draw: 1, baseDamage: 17 });
+    const ar = w.flyingArrows[0];
+    ar.spin = 0;
+    ar.laserCooldown = 0;
+    w.drainEvents();
+    w._updateSpecialFlyingArrows(1 / 60);
+    assert.equal(p0.hp, 100);
+    assert.equal(w.drainEvents().filter((e) => e.e === 'laser_burn').length, 0);
+
+    w._markArrowDeflected(ar, 0, 0);
+    ar.laserCooldown = 0;
+    w._updateSpecialFlyingArrows(1 / 60);
+    assert.ok(p0.hp < 100);
+    assert.equal(w.drainEvents().filter((e) => e.e === 'laser_burn' && e.p === p0.id).length, 1);
+  }
+
+  // Deflected arrow sweeping back into Boss #2 Tower Shield after deflectCooldown <= 0 is intercepted
+  {
+    const w = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+    w.jumpToWave(10);
+    const boss = w.archers.find((a) => a.isBoss);
+    const sh = w._shieldSegment(boss);
+    const startHp = boss.shieldHp;
+    w._spawnArrow(boss, sh.cx - 25, sh.cy, 0, 14, 'laser', false, { draw: 1, baseDamage: 17 });
+    const ar = w.flyingArrows[0];
+    w._markArrowDeflected(ar, 0, 0);
+    ar.life = 0.2;
+    ar.prevX = sh.cx - 25;
+    ar.prevY = sh.cy;
+    globalThis.Matter.Body.setPosition(ar.body, { x: sh.cx + 25, y: sh.cy });
+    w._updateSpecialFlyingArrows(1 / 60);
+    assert.ok(boss.shieldHp < startHp);
+  }
+});
+
+test('GameRenderer caches bossHudBar offset and skips per-frame getBoundingClientRect during banner rendering (#11 lightweight)', () => {
+  let hudRectCalls = 0;
+  let canvasRectCalls = 0;
+  let hudBottom = 160;
+  let hudHidden = false;
+  const hudEl = {
+    classList: { contains: (c) => c === 'hidden' && hudHidden },
+    getBoundingClientRect() { hudRectCalls += 1; return { bottom: hudBottom }; },
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: (id) => (id === 'bossHudBar' ? hudEl : null) };
+  try {
+    const canvasStub = {
+      width: 1280,
+      height: 720,
+      getContext: () => ({}),
+      getBoundingClientRect() { canvasRectCalls += 1; return { left: 0, top: 10, width: 1280, height: 720 }; },
+    };
+    const r = new GameRenderer(canvasStub);
+    r.applyEvents([{ e: 'boss_spawn', bossKey: 'pyro', name: '爆裂焰魔', sub: 'test', accent: '#f59e0b' }]);
+    assert.equal(r.bossHudBottom, 150); // 160 - 10
+
+    const callsAfterSpawn = hudRectCalls + canvasRectCalls;
+    const translatedYs = [];
+    const ctxStub = {
+      save() {}, restore() {}, scale() {},
+      translate(_x, y) { translatedYs.push(y); },
+      getTransform: () => ({ d: 1, f: 0 }),
+      beginPath() {}, arc() {}, fill() {}, clip() {}, stroke() {},
+      drawImage() {}, strokeText() {}, fillText() {},
+      set textAlign(_) {}, set globalAlpha(_) {}, set font(_) {},
+      set strokeStyle(_) {}, set lineWidth(_) {}, set fillStyle(_) {},
+      set shadowColor(_) {}, set shadowBlur(_) {},
+    };
+    r._drawTexts(ctxStub);
+    r._drawTexts(ctxStub);
+    r._drawTexts(ctxStub);
+    assert.equal(hudRectCalls + canvasRectCalls, callsAfterSpawn);
+    // Clamped below cached bossHudBottom (150 + 6 + 34 * pop >= 190 > 170)
+    assert.ok(translatedYs.length === 3 && translatedYs.every((y) => y >= 190));
+
+    // resize() refreshes cache when DOM bar height changes
+    hudBottom = 180;
+    r.resize();
+    assert.equal(r.bossHudBottom, 170);
+    hudHidden = true;
+    r.refreshBossHudOffset(hudEl);
+    assert.equal(r.bossHudBottom, null);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});

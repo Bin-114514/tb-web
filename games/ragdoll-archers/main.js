@@ -270,6 +270,7 @@ let p2Loadout = [...DEFAULT_LOADOUT];
 let randomMode = initialPrefs.randomMode;
 let p2RandomMode = false;
 let pendingClientHello = null;
+let hostHelloApplied = false;
 let activeEditSlot = 0;
 let activeSlot = 0;
 
@@ -539,6 +540,7 @@ let lastShopSecondShown = -1;
 let lastShopRenderKey = '';
 let lastShopGridKey = '';
 const lastEquipStripKey = ['', ''];
+let lastBossHudLayoutKey = 'hidden';
 let renderState = null;
 let prevSnap = null;
 let currSnap = null;
@@ -720,6 +722,8 @@ function resetPvpRuntimeState() {
 }
 
 function resetHostRoomUI(statusText = '点击“生成房间码”等待好友加入。') {
+  pendingClientHello = null;
+  hostHelloApplied = false;
   if (ui.hostRoomCode) ui.hostRoomCode.textContent = '----';
   if (ui.btnCopyCode) ui.btnCopyCode.disabled = true;
   if (ui.btnCreateRoom) ui.btnCreateRoom.textContent = '生成房间码';
@@ -925,7 +929,11 @@ function syncPvpFreezeState(nowMs = performance.now()) {
         sendHostCountdownState();
       }
     } else if (phase === 'countdown') {
-      renderCountdownUI(Math.max(1, Math.ceil(clientCountdownRemMs / 1000)), true);
+      if (!clientCountdownPaused) {
+        clientCountdownRemMs = Math.max(1, clientCountdownRemMs - Math.max(0, now - clientCountdownSyncedAt));
+        clientCountdownSyncedAt = now;
+      }
+      renderCountdownUI(Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(clientCountdownRemMs / 1000))), true);
     }
   } else if (!frozen && wasPvpFrozen) {
     wasPvpFrozen = false;
@@ -949,7 +957,7 @@ function syncPvpFreezeState(nowMs = performance.now()) {
       }
     } else if (phase === 'countdown') {
       clientCountdownSyncedAt = now;
-      renderCountdownUI(Math.max(1, Math.ceil(clientCountdownRemMs / 1000)), clientCountdownPaused);
+      renderCountdownUI(Math.max(1, Math.min(PVP_ROUND_COUNTDOWN_SEC, Math.ceil(clientCountdownRemMs / 1000))), clientCountdownPaused);
     }
   }
 
@@ -2063,15 +2071,25 @@ function updateHud(state) {
         if (ui.bossHudHpFill) {
           ui.bossHudHpFill.style.width = `${Math.max(0, Math.min(100, (bi.hp / bi.mh) * 100))}%`;
         }
+        let hasShield = false;
         if (ui.bossHudShieldWrap && ui.bossHudShieldFill) {
-          const hasShield = bi.ms > 0 && bi.sh > 0;
+          hasShield = bi.ms > 0 && bi.sh > 0;
           ui.bossHudShieldWrap.classList.toggle('hidden', !hasShield);
           if (hasShield) {
             ui.bossHudShieldFill.style.width = `${Math.max(0, Math.min(100, (bi.sh / bi.ms) * 100))}%`;
           }
         }
+        const layoutKey = `${bi.k || 'boss'}:${hasShield ? 1 : 0}`;
+        if (layoutKey !== lastBossHudLayoutKey) {
+          lastBossHudLayoutKey = layoutKey;
+          renderer.refreshBossHudOffset(ui.bossHudBar);
+        }
       } else {
         ui.bossHudBar.classList.add('hidden');
+        if (lastBossHudLayoutKey !== 'hidden') {
+          lastBossHudLayoutKey = 'hidden';
+          renderer.refreshBossHudOffset(ui.bossHudBar);
+        }
       }
     }
   } else {
@@ -2099,6 +2117,10 @@ function updateHud(state) {
     if (ui.soloMeta) ui.soloMeta.classList.add('hidden');
     if (ui.soloModeTag) ui.soloModeTag.classList.add('hidden');
     if (ui.bossHudBar) ui.bossHudBar.classList.add('hidden');
+    if (lastBossHudLayoutKey !== 'hidden') {
+      lastBossHudLayoutKey = 'hidden';
+      renderer.refreshBossHudOffset(ui.bossHudBar);
+    }
   }
 
   // Keep blind-box active arrow icon updated on the bottom dock.
@@ -2292,6 +2314,8 @@ function returnToLobby(notice = '') {
   phase = 'combat';
   clearPause();
   resetPvpRuntimeState();
+  pendingClientHello = null;
+  hostHelloApplied = false;
   lastShopRenderKey = '';
   lastShopGridKey = '';
   world = null;
@@ -2320,6 +2344,10 @@ function returnToLobby(notice = '') {
   if (ui.hud) ui.hud.classList.add('hidden');
   if (ui.topCenterBar) ui.topCenterBar.classList.add('hidden');
   if (ui.bossHudBar) ui.bossHudBar.classList.add('hidden');
+  if (lastBossHudLayoutKey !== 'hidden') {
+    lastBossHudLayoutKey = 'hidden';
+    renderer.refreshBossHudOffset(ui.bossHudBar);
+  }
   if (ui.p1LivesBadge) ui.p1LivesBadge.classList.add('hidden');
   if (ui.topRightActions) ui.topRightActions.classList.add('hidden');
   if (ui.arrowDock) ui.arrowDock.classList.add('hidden');
@@ -2359,6 +2387,8 @@ function startSolo() {
   phase = 'combat';
   paused = false;
   resetPvpRuntimeState();
+  pendingClientHello = null;
+  hostHelloApplied = false;
   victoryShown = false;
   roundBannerKey = '';
   roundSettledKey = '';
@@ -2408,9 +2438,11 @@ function startHostMatch() {
   lastEquipStripKey[1] = '';
   activeSlot = 0;
   lastDockArrowId = null;
-  p2Loadout = pendingClientHello ? normalizeLoadout(pendingClientHello.loadout) : [...DEFAULT_LOADOUT];
-  p2RandomMode = pendingClientHello ? Boolean(pendingClientHello.randomMode) : false;
+  const hadPendingHello = Boolean(pendingClientHello);
+  p2Loadout = hadPendingHello ? normalizeLoadout(pendingClientHello.loadout) : [...DEFAULT_LOADOUT];
+  p2RandomMode = hadPendingHello ? Boolean(pendingClientHello.randomMode) : false;
   pendingClientHello = null;
+  hostHelloApplied = hadPendingHello;
   rematchVotes = [false, false];
   renderer.clearEffects();
   renderer.clearDecals();
@@ -2449,7 +2481,9 @@ function resetMatchHost() {
   lastEquipStripKey[0] = '';
   lastEquipStripKey[1] = '';
   rematchVotes = [false, false];
+  activeSlot = 0;
   cancelLocalDrag(false);
+  resetCrouch();
   hideRoundBanner();
   if (ui.victoryModal) {
     ui.victoryModal.classList.add('hidden');
@@ -2470,7 +2504,6 @@ function resetMatchHost() {
     soloLoadout = buildSoloLoadout(loadoutSlots);
     activeShopTab = 'gear';
     shopEditSlot = -1;
-    activeSlot = 0;
     world.resetMatch({
       mode: 'solo',
       soloPreset,
@@ -2507,16 +2540,18 @@ function resetMatchHost() {
 }
 
 function applyClientSnapshot(snap) {
+  const { ev, ...rest } = snap;
+  const cloned = cloneSnap(rest);
   if (!currSnap) {
-    prevSnap = cloneSnap(snap);
-    currSnap = cloneSnap(snap);
+    prevSnap = cloned;
+    currSnap = cloned;
   } else {
     prevSnap = currSnap;
-    currSnap = cloneSnap(snap);
+    currSnap = cloned;
   }
   snapTime = performance.now();
-  if (snap.ev && snap.ev.length > 0) {
-    handleEventsForAudioAndVFX(snap.ev);
+  if (ev && ev.length > 0) {
+    handleEventsForAudioAndVFX(ev);
   }
   updateHud(snap);
 }
@@ -2672,6 +2707,8 @@ net.onConnected = () => {
 
 net.onDisconnect = (info) => {
   if (mode === 'host' || mode === 'client') {
+    pendingClientHello = null;
+    hostHelloApplied = false;
     const reason = info?.reason === 'timeout' ? '对手响应超时' : '对手已掉线';
     if (!victoryShown) {
       const p1Score = renderState?.p1Score ?? renderState?.sc?.[0] ?? 0;
@@ -2722,11 +2759,13 @@ net.onMessage = (msg) => {
   }
 
   if (msg.t === 'hello' && net.isHost) {
+    if (hostHelloApplied) return;
     if (world && mode === 'host') {
+      hostHelloApplied = true;
       p2Loadout = normalizeLoadout(msg.loadout);
       p2RandomMode = Boolean(msg.randomMode);
       world.setLoadout(1, p2Loadout, p2RandomMode);
-    } else {
+    } else if (!pendingClientHello) {
       pendingClientHello = { loadout: msg.loadout, randomMode: msg.randomMode };
     }
     return;
@@ -2808,7 +2847,6 @@ net.onMessage = (msg) => {
         setTouchControlsVisible(true);
         if (ui.shopModal) ui.shopModal.classList.add('hidden');
       }
-      net.send({ t: 'hello', loadout: [...loadoutSlots], randomMode });
     } else if (msg.t === 'st') {
       applyClientSnapshot(msg);
     } else if (msg.t === 'link_pause') {
@@ -2922,7 +2960,12 @@ net.onMessage = (msg) => {
       lastEquipStripKey[0] = '';
       lastEquipStripKey[1] = '';
       rematchVotes = [false, false];
+      activeSlot = 0;
       cancelLocalDrag(false);
+      resetCrouch();
+      lastSentAim = false;
+      lastSentCrouch = false;
+      lastSentSlot = 0;
       hideRoundBanner();
       prevSnap = null;
       currSnap = null;
@@ -3347,6 +3390,8 @@ if (ui.btnCancelHostRoom) {
 if (ui.btnCreateRoom) {
   ui.btnCreateRoom.addEventListener('click', async () => {
     sfx.unlock();
+    pendingClientHello = null;
+    hostHelloApplied = false;
     ui.btnCreateRoom.disabled = true;
     if (ui.hostStatus) {
       ui.hostStatus.classList.remove('is-offline', 'is-recovered');
