@@ -248,3 +248,55 @@ test('shop ignores Escape pause and clears residual pause on shop open and comba
   assert.equal(client.run('paused'), false);
   assert.ok(client.element('pauseModal').classList.contains('hidden'));
 });
+
+test('solo blind-box hides quiver unlock/replace controls and rejects slot actions without spending gold', async () => {
+  const blind = await loadGame();
+  blind.run("randomMode = true; soloPreset = 'standard'; startSolo(); econ.gold[0] = 500; world.archers[0].hp = 50; openShopHost(false);");
+  const blindHtml = blind.element('shopSoloSupplies').innerHTML;
+  assert.ok(blindHtml.includes('buy_bandage'));
+  assert.ok(blindHtml.includes('buy_life'));
+  assert.ok(!blindHtml.includes('unlock_slot'));
+  assert.ok(!blindHtml.includes('edit_slot'));
+  assert.ok(!blindHtml.includes('quiver-shop-wrap'));
+
+  const beforeLoadout = [...blind.run('soloLoadout')];
+  blind.run("handleHostShopAction(0, 'unlock_slot'); handleHostShopAction(0, 'edit_slot', null, 1); handleHostShopAction(0, 'pick_arrow', 'tnt');");
+  assert.equal(blind.run('econ.gold[0]'), 500);
+  assert.equal(blind.run('soloProg.unlockedSlots'), 3);
+  assert.equal(blind.run('shopEditSlot'), -1);
+  assert.deepEqual([...blind.run('soloLoadout')], beforeLoadout);
+
+  // Other solo supplies, equipment, and permanent upgrades still work
+  blind.run("handleHostShopAction(0, 'buy_bandage')");
+  assert.ok(blind.run('world.archers[0].hp > 50'));
+  assert.ok(blind.run('econ.gold[0] < 500'));
+  blind.run("handleHostShopAction(0, 'buy_life')");
+  assert.equal(blind.run('soloProg.extraLives'), 1);
+  blind.run("handleHostShopAction(0, 'buy', 'helmet')");
+  assert.equal(blind.run('econ.equip[0].helmet'), true);
+  blind.run("handleHostShopAction(0, 'buy_upgrade', 'maxHp')");
+  assert.equal(blind.run('soloProg.upgrades.maxHp'), 1);
+
+  // Normal solo keeps slot unlock UI and behavior
+  const normal = await loadGame();
+  normal.run("randomMode = false; soloPreset = 'standard'; startSolo(); econ.gold[0] = 500; openShopHost(false);");
+  assert.ok(normal.element('shopSoloSupplies').innerHTML.includes('unlock_slot'));
+  normal.run("handleHostShopAction(0, 'unlock_slot')");
+  assert.equal(normal.run('soloProg.unlockedSlots'), 4);
+  assert.equal(normal.run('econ.gold[0]'), 400);
+});
+
+test('HUD balloon status pill reads bc instead of boss flag bo', async () => {
+  const game = await loadGame();
+  const p1Status = game.element('p1Status');
+  const p2Status = game.element('p2Status');
+
+  game.run('renderStatusPills(ui.p2Status, { bo: 1, bc: 0, ps: 0, el: 0, bn: 0, rs: 0, ex: 0 })');
+  assert.ok(!p2Status.innerHTML.includes('浮空'));
+
+  game.run('renderStatusPills(ui.p1Status, { bo: 0, bc: 1, ps: 0, el: 0, bn: 0, rs: 0, ex: 0 })');
+  assert.ok(p1Status.innerHTML.includes('浮空'));
+
+  game.run('renderStatusPills(ui.p2Status, { bo: 1, bc: 2, ps: 0, el: 0, bn: 0, rs: 0, ex: 0 })');
+  assert.ok(p2Status.innerHTML.includes('浮空'));
+});

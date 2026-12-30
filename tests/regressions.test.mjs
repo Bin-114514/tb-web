@@ -233,3 +233,184 @@ test('PvP resolves all same-step lethal damage uniformly while preserving out-of
     assert.equal(solo.matchWinner, 1);
   }
 });
+
+test('deflected arrows reset Matter collision group to hit original shooter while undeflected stay self-immune', () => {
+  // Undeflected arrow cannot self-hit its shooter
+  {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const p0 = w.archers[0];
+    w._spawnArrow(p0, p0.parts.torso.position.x, p0.parts.torso.position.y, Math.PI, 12, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    assert.equal(ar.body.collisionFilter.group, p0.group);
+    w.step(false);
+    assert.equal(p0.hp, 100);
+  }
+
+  // Bow deflection resets group to 0 and lets deflected arrow hit original shooter via Matter.js collision
+  {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const [p0, p1] = w.archers;
+    const bow = w._bowSegment(p1);
+    w._spawnArrow(p0, bow.cx - 20, bow.cy, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    ar.life = 0.1;
+    ar.prevX = bow.cx - 20;
+    ar.prevY = bow.cy;
+    globalThis.Matter.Body.setPosition(ar.body, { x: bow.cx + 20, y: bow.cy });
+    w._updateSpecialFlyingArrows(1 / 60);
+    assert.equal(ar.deflected, true);
+    assert.equal(ar.body.collisionFilter.group, 0);
+
+    ar.deflectCooldown = 0;
+    ar.hitCooldown = 0;
+    ar.life = 0.2;
+    globalThis.Matter.Body.setPosition(ar.body, { x: p0.parts.torso.position.x, y: p0.parts.torso.position.y });
+    globalThis.Matter.Body.setVelocity(ar.body, { x: -10, y: 0 });
+    w.step(false);
+    assert.ok(p0.hp < 100);
+  }
+
+  // Buckler deflection via both _onArrowHit and segment sweep resets group to 0
+  {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const [p0, p1] = w.archers;
+    w.setEquipment(1, { buckler: true, bucklerHp: 50 });
+    w._spawnArrow(p0, p1.parts.torso.position.x - 20, p1.parts.torso.position.y, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar1 = w.flyingArrows[0];
+    w._onArrowHit(ar1, p1.parts.torso);
+    assert.equal(ar1.deflected, true);
+    assert.equal(ar1.body.collisionFilter.group, 0);
+
+    const bk = w._bucklerSegment(p1);
+    w._spawnArrow(p0, bk.cx - 20, bk.cy, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar2 = w.flyingArrows[1];
+    ar2.life = 0.1;
+    ar2.prevX = bk.cx - 20;
+    ar2.prevY = bk.cy;
+    globalThis.Matter.Body.setPosition(ar2.body, { x: bk.cx + 20, y: bk.cy });
+    w._updateSpecialFlyingArrows(1 / 60);
+    assert.equal(ar2.deflected, true);
+    assert.equal(ar2.body.collisionFilter.group, 0);
+  }
+
+  // Boss Tower Shield deflection resets group to 0
+  {
+    const w = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+    w.jumpToWave(10);
+    const p0 = w.archers[0];
+    const boss = w.archers.find((a) => a.isBoss);
+    w._spawnArrow(p0, boss.shieldBody.position.x - 20, boss.shieldBody.position.y, 0, 14, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    w._onArrowHit(ar, boss.shieldBody);
+    assert.equal(ar.deflected, true);
+    assert.equal(ar.body.collisionFilter.group, 0);
+  }
+
+  // Solo revive shockwave deflection resets group to 0
+  {
+    const w = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+    w.setPlayerExtraLives(1);
+    const enemy = w.archers.find((a) => a.id !== 0);
+    const spawn = w.arena.spawns[0];
+    w._spawnArrow(enemy, spawn.x + 60, spawn.y, Math.PI, 12, 'default', false, { draw: 1, baseDamage: 26 });
+    const ar = w.flyingArrows[0];
+    w._triggerRevive(w.archers[0]);
+    assert.equal(ar.deflected, true);
+    assert.equal(ar.body.collisionFilter.group, 0);
+  }
+});
+
+test('settled PvP round and cleared Solo wave prevent further damage and armor loss while preserving cleanup', () => {
+  // PvP settled round
+  {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const [p0, p1] = w.archers;
+    w.setEquipment(0, { helmet: true, chestplate: true, chestplateHp: 60, buckler: true, bucklerHp: 50 });
+    w._finishRound(0, '击倒获胜');
+    p0.poisonTimer = 1;
+    p0.poisonTick = 0.49;
+    p0.electroTimer = 1;
+    w.stuckArrows.push(
+      {
+        id: 201, type: 'tnt', ownerId: 1, targetBody: p0.parts.torso, targetArcherId: 0, targetPart: 'torso',
+        localX: 0, localY: 0, localAngle: 0, visualScale: 1, fuseElapsed: 1.599, fuseRatio: 0.99, tntTickAcc: 0, activeTimer: 0, grindAcc: 0,
+      },
+      {
+        id: 202, type: 'chainsaw', ownerId: 1, targetBody: p0.parts.torso, targetArcherId: 0, targetPart: 'torso',
+        localX: 0, localY: 0, localAngle: 0, visualScale: 1, fuseElapsed: 0, fuseRatio: 0, tntTickAcc: 0, activeTimer: 0.5, grindAcc: 0.199,
+      }
+    );
+    w._spawnArrow(p1, p0.parts.head.position.x, p0.parts.head.position.y, Math.PI, 16, 'axe', false, { draw: 1, baseDamage: 35 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], p0.parts.head);
+    w._spawnArrow(p1, p0.parts.torso.position.x, p0.parts.torso.position.y, Math.PI, 16, 'default', false, { draw: 1, baseDamage: 26 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], p0.parts.torso);
+    w._spawnArrow(p1, p0.parts.torso.position.x, p0.parts.torso.position.y, Math.PI, 16, 'laser', false, { draw: 1, baseDamage: 17 });
+    w.step(false);
+    assert.equal(p0.hp, 100);
+    assert.equal(p0.alive, true);
+    assert.equal(p0.helmet, 1);
+    assert.equal(p0.equipment.helmet, true);
+    assert.equal(p0.chestplateHp, 60);
+    assert.equal(p0.equipment.chestplate, true);
+    assert.equal(p0.bucklerHp, 50);
+    assert.equal(p0.equipment.buckler, true);
+  }
+
+  // Solo cleared wave: no HP/armor loss, dead enemy corpse cleanup still runs
+  {
+    const w = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+    const p0 = w.archers[0];
+    const enemy = w.archers.find((a) => a.id !== 0);
+    const enemyId = enemy.id;
+    w.setEquipment(0, { helmet: true, chestplate: true, chestplateHp: 60, buckler: true, bucklerHp: 50 });
+    w._applyDamage(enemy, 9999, 800, 400, 'arrow');
+    assert.equal(w.winner, 0);
+    p0.poisonTimer = 1;
+    p0.poisonTick = 0.49;
+    w.stuckArrows.push(
+      {
+        id: 203, type: 'tnt', ownerId: enemyId, targetBody: p0.parts.torso, targetArcherId: 0, targetPart: 'torso',
+        localX: 0, localY: 0, localAngle: 0, visualScale: 1, fuseElapsed: 1.599, fuseRatio: 0.99, tntTickAcc: 0, activeTimer: 0, grindAcc: 0,
+      },
+      {
+        id: 204, type: 'chainsaw', ownerId: enemyId, targetBody: p0.parts.torso, targetArcherId: 0, targetPart: 'torso',
+        localX: 0, localY: 0, localAngle: 0, visualScale: 1, fuseElapsed: 0, fuseRatio: 0, tntTickAcc: 0, activeTimer: 0.5, grindAcc: 0.199,
+      }
+    );
+    w._spawnArrow(enemy, p0.parts.head.position.x, p0.parts.head.position.y, Math.PI, 16, 'axe', false, { draw: 1, baseDamage: 35 });
+    w._onArrowHit(w.flyingArrows[w.flyingArrows.length - 1], p0.parts.head);
+    // Allow extra ticks for killing-blow hitstop/slow-mo before 2.5s corpse purge
+    for (let i = 0; i < 200; i++) w.step(false);
+    assert.equal(p0.hp, 100);
+    assert.equal(p0.helmet, 1);
+    assert.equal(p0.chestplateHp, 60);
+    assert.equal(p0.bucklerHp, 50);
+    assert.equal(w._getArcherById(enemyId), null);
+  }
+});
+
+test('snapshot bc reports attached balloons while preserving bo boss flag', () => {
+  const solo = new PhysicsWorld({ mode: 'solo', arenaIndex: 0 });
+  solo.jumpToWave(5);
+  const boss = solo.archers.find((a) => a.isBoss);
+  let snapBoss = solo.getSnapshot([]).p.find((p) => p.id === boss.id);
+  assert.equal(snapBoss.bo, 1);
+  assert.equal(snapBoss.bc, 0);
+
+  solo._attachBalloon(boss.parts.torso, boss.id, boss.parts.torso.position.x, boss.parts.torso.position.y);
+  snapBoss = solo.getSnapshot([]).p.find((p) => p.id === boss.id);
+  assert.equal(snapBoss.bo, 1);
+  assert.equal(snapBoss.bc, 1);
+
+  solo.balloons = [];
+  snapBoss = solo.getSnapshot([]).p.find((p) => p.id === boss.id);
+  assert.equal(snapBoss.bo, 1);
+  assert.equal(snapBoss.bc, 0);
+
+  const pvp = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+  const p0 = pvp.archers[0];
+  pvp._attachBalloon(p0.parts.torso, 0, p0.parts.torso.position.x, p0.parts.torso.position.y);
+  const snapP0 = pvp.getSnapshot([]).p[0];
+  assert.equal(snapP0.bo, 0);
+  assert.equal(snapP0.bc, 1);
+});

@@ -1598,7 +1598,7 @@ export class PhysicsWorld {
     }
 
     // Poison DoT (reduced -40% by Blast Cloak)
-    if (a.poisonTimer > 0) {
+    if (this.winner === -1 && a.poisonTimer > 0) {
       a.poisonTimer = Math.max(0, a.poisonTimer - dt);
       a.poisonTick += dt;
       if (a.poisonTick >= POISON_TICK_INTERVAL) {
@@ -1620,7 +1620,7 @@ export class PhysicsWorld {
     }
 
     // Electro spasms: violent random limb torque for 1.5s
-    if (a.electroTimer > 0) {
+    if (this.winner === -1 && a.electroTimer > 0) {
       a.electroTimer = Math.max(0, a.electroTimer - dt);
       a.electroTick += dt;
       const mScale = this.baseArcherMass > 0 ? a.totalMass / this.baseArcherMass : a.scale * a.scale;
@@ -1748,7 +1748,19 @@ export class PhysicsWorld {
     }
   }
 
+  _markArrowDeflected(arrow, deflectCooldown = 0.25, hitCooldown = 0) {
+    arrow.deflected = true;
+    arrow.deflectCooldown = Math.max(arrow.deflectCooldown || 0, deflectCooldown);
+    if (hitCooldown > 0) {
+      arrow.hitCooldown = Math.max(arrow.hitCooldown || 0, hitCooldown);
+    }
+    if (arrow.body?.collisionFilter) {
+      arrow.body.collisionFilter.group = 0;
+    }
+  }
+
   _mitigateBuckler(target, dmg, hitX, hitY, isArmorBreaker = false) {
+    if (this.winner !== -1) return { blocked: false, broken: false };
     if (!target?.equipment?.buckler || target.bucklerHp <= 0) return { blocked: false, broken: false };
     const loss = isArmorBreaker ? target.bucklerHp : Math.max(10, Math.round(dmg * 0.65));
     target.bucklerHp = Math.max(0, Math.round((target.bucklerHp - loss) * 10) / 10);
@@ -1775,6 +1787,7 @@ export class PhysicsWorld {
   }
 
   _damageBossShield(boss, dmg, hitX, hitY) {
+    if (this.winner !== -1) return false;
     if (!boss || !boss.shieldBody || boss.shieldHp <= 0) return false;
     const loss = Math.max(0, Number(dmg) || 0);
     boss.shieldHp = Math.max(0, Math.round((boss.shieldHp - loss) * 10) / 10);
@@ -1855,8 +1868,7 @@ export class PhysicsWorld {
           x: (adx / d) * 16,
           y: (ady / d) * 10 - 5,
         });
-        arrow.deflected = true;
-        arrow.deflectCooldown = 0.5;
+        this._markArrowDeflected(arrow, 0.5);
       }
     }
 
@@ -1872,6 +1884,7 @@ export class PhysicsWorld {
   }
 
   _mitigateChestplate(target, dmg, hitX, hitY, isArmorBreaker = false) {
+    if (this.winner !== -1) return dmg;
     if (!target?.equipment?.chestplate || target.chestplateHp <= 0) return dmg;
     const absorbed = dmg * 0.4;
     const reduced = dmg - absorbed;
@@ -1969,7 +1982,7 @@ export class PhysicsWorld {
 
   _applyDamage(target, amount, x, y, reason, opts = {}) {
     if (!target || !target.alive) return 0;
-    if (this.mode === 'solo' && target.id === 0 && this.winner === 0) return 0;
+    if (this.winner !== -1) return 0;
     if ((target.invulnTimer || 0) > 0 && reason !== 'cliff') return 0;
     const dmg = Math.max(0, Number(amount) || 0);
     const prevHp = target.hp;
@@ -2229,6 +2242,10 @@ export class PhysicsWorld {
     const shieldBoss = this.shieldByBodyId?.get(other.id);
     if (shieldBoss) {
       if (arrow.ownerId === shieldBoss.id && !arrow.deflected) return;
+      if (this.winner !== -1) {
+        this._removeFlyingArrow(arrow);
+        return;
+      }
       const hitX = arrow.body.position.x + Math.cos(arrow.body.angle) * 18;
       const hitY = arrow.body.position.y + Math.sin(arrow.body.angle) * 18;
       const isHeavyBreaker = arrow.type === 'axe' || arrow.type === 'mace';
@@ -2255,9 +2272,7 @@ export class PhysicsWorld {
         y: clamp(-arrow.body.velocity.y * 0.35 - 3.8, -14, 12),
       });
       this.M.Body.setAngularVelocity(arrow.body, (arrow.body.velocity.x >= 0 ? -1 : 1) * 0.3);
-      arrow.deflected = true;
-      arrow.deflectCooldown = 0.28;
-      arrow.hitCooldown = 0.16;
+      this._markArrowDeflected(arrow, 0.28, 0.16);
       return;
     }
 
@@ -2275,6 +2290,10 @@ export class PhysicsWorld {
     const vy = arrow.body.velocity.y;
 
     if (partInfo) {
+      if (this.winner !== -1) {
+        this._removeFlyingArrow(arrow);
+        return;
+      }
       const target = this._getArcherById(partInfo.archerId);
       if (!target || target.removed) {
         this._removeFlyingArrow(arrow);
@@ -2303,9 +2322,7 @@ export class PhysicsWorld {
             y: clamp(-vy * 0.35 - 3.6, -14, 12),
           });
           this.M.Body.setAngularVelocity(arrow.body, (vx >= 0 ? -1 : 1) * 0.32);
-          arrow.deflected = true;
-          arrow.deflectCooldown = 0.25;
-          arrow.hitCooldown = 0.16;
+          this._markArrowDeflected(arrow, 0.25, 0.16);
           return;
         }
       }
@@ -2665,7 +2682,7 @@ export class PhysicsWorld {
       const dx = a.parts.torso.position.x - x;
       const dy = a.parts.torso.position.y - y;
       const d = Math.hypot(dx, dy);
-      if (d < radius + 36) {
+      if (this.winner === -1 && d < radius + 36) {
         const falloff = clamp(1 - d / (radius + 36), 0.15, 1);
         const babyExpMult = this.mode === 'solo' && this.soloPreset === 'baby' && a.id === 0 && opts.ownerId !== undefined && opts.ownerId !== 0 && opts.ownerId !== -1 ? BABY_ENEMY_DMG_MULT : 1;
         const dmg = maxDmg * falloff * cloakDmgMult * babyExpMult;
@@ -2703,7 +2720,7 @@ export class PhysicsWorld {
       }
 
       // Explosions also heavily damage Boss #2's Tower Shield
-      if (a.shieldBody && a.shieldHp > 0) {
+      if (this.winner === -1 && a.shieldBody && a.shieldHp > 0) {
         const sd = Math.hypot(a.shieldBody.position.x - x, a.shieldBody.position.y - y);
         if (sd < radius + 28) {
           const sFall = clamp(1 - sd / (radius + 28), 0.25, 1);
@@ -2711,6 +2728,7 @@ export class PhysicsWorld {
         }
       }
 
+      if (this.winner !== -1 && a.alive) continue;
       const bootKb = a.equipment.boots ? 0.55 : 1;
       const bossKb = a.isBoss ? 0.35 : 1;
       for (const body of a.bodyList) {
@@ -2833,7 +2851,7 @@ export class PhysicsWorld {
       } else if (s.type === 'chainsaw' && s.activeTimer > 0) {
         s.activeTimer = Math.max(0, s.activeTimer - dt);
         s.grindAcc += dt;
-        if (s.grindAcc >= CHAINSAW_TICK_INTERVAL) {
+        if (this.winner === -1 && s.grindAcc >= CHAINSAW_TICK_INTERVAL) {
           s.grindAcc -= CHAINSAW_TICK_INTERVAL;
           const [wx, wy] = bodyToWorldOffset(s.targetBody, s.localX, s.localY, s.localAngle);
           const target = s.targetArcherId >= 0 ? this._getArcherById(s.targetArcherId) : null;
@@ -2978,7 +2996,7 @@ export class PhysicsWorld {
       const ay = arrow.body.position.y;
 
       // 1a. Boss #2 Tower Shield segment sweep check (blocks regular/tactical arrows cleanly even at high speed)
-      if (!arrow.deflected && arrow.life > 0.02) {
+      if (this.winner === -1 && !arrow.deflected && arrow.life > 0.02) {
         let hitShield = false;
         for (const defender of this.archers) {
           if (defender.id === arrow.ownerId || !defender.alive || !defender.shieldBody || defender.shieldHp <= 0) continue;
@@ -2995,7 +3013,7 @@ export class PhysicsWorld {
       }
 
       // 1b. Buckler frontal segment sweep & Bow Deflection check (siege_bolt bypasses bow deflection!)
-      if (!arrow.deflected && arrow.life > 0.04 && DEFLECTABLE_ARROWS.has(arrow.type)) {
+      if (this.winner === -1 && !arrow.deflected && arrow.life > 0.04 && DEFLECTABLE_ARROWS.has(arrow.type)) {
         for (const defender of this.archers) {
           if (defender.id === arrow.ownerId || !defender.alive) continue;
           const vx = arrow.body.velocity.x;
@@ -3012,8 +3030,7 @@ export class PhysicsWorld {
                   y: clamp(-vy * 0.35 - 3.8, -18, 14),
                 });
                 Body.setAngularVelocity(arrow.body, (vx >= 0 ? -1 : 1) * 0.32);
-                arrow.deflected = true;
-                arrow.deflectCooldown = 0.25;
+                this._markArrowDeflected(arrow, 0.25);
                 break;
               }
             }
@@ -3040,8 +3057,7 @@ export class PhysicsWorld {
                 y: clamp(reflectY, -20, 14),
               });
               Body.setAngularVelocity(arrow.body, (vx >= 0 ? -1 : 1) * 0.34);
-              arrow.deflected = true;
-              arrow.deflectCooldown = 0.25;
+              this._markArrowDeflected(arrow, 0.25);
               // Slight recoil on defender's bow arm
               Body.applyForce(defender.parts.lowerArmF, defender.parts.lowerArmF.position, {
                 x: vx * 0.0025,
@@ -3194,7 +3210,7 @@ export class PhysicsWorld {
         const ly2 = ay + dy;
 
         // Burn enemies (or Boss #2 Tower Shield) touching beams
-        if (arrow.laserCooldown <= 0) {
+        if (this.winner === -1 && arrow.laserCooldown <= 0) {
           for (const foe of this.archers) {
             if (foe.id === arrow.ownerId || !foe.alive) continue;
             if (foe.shieldBody && foe.shieldHp > 0) {
@@ -3937,6 +3953,12 @@ export class PhysicsWorld {
     }
 
     const aliveEnemies = this.archers.filter((a) => a.id !== 0 && a.alive).length;
+    const balloonCounts = new Map();
+    for (const bl of this.balloons) {
+      if (bl.archerId >= 0) {
+        balloonCounts.set(bl.archerId, (balloonCounts.get(bl.archerId) || 0) + 1);
+      }
+    }
 
     return {
       t: 'st',
@@ -4017,6 +4039,7 @@ export class PhysicsWorld {
           ],
           sc: r2(a.scale),
           bo: a.isBoss ? 1 : 0,
+          bc: balloonCounts.get(a.id) || 0,
           bn: a.burnTimer > 0 ? 1 : 0,
           ps: a.poisonTimer > 0 ? 1 : 0,
           el: a.electroTimer > 0 ? 1 : 0,

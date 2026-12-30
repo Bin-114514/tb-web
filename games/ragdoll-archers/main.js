@@ -953,7 +953,7 @@ function renderStatusPills(el, p) {
   if (p.ps > 0) pills.push('<span class="status-pill poison">中毒</span>');
   if (p.el > 0) pills.push('<span class="status-pill electro">电击</span>');
   if (p.bn) pills.push('<span class="status-pill burn">灼烧</span>');
-  if (p.bo > 0) pills.push('<span class="status-pill balloon">浮空</span>');
+  if (p.bc > 0) pills.push('<span class="status-pill balloon">浮空</span>');
   if (p.rs >= 2) pills.push(`<span class="status-pill rapid">连射×${p.rs}</span>`);
   if (p.ex) pills.push('<span class="status-pill exhausted">力竭</span>');
   el.innerHTML = pills.join('');
@@ -1033,10 +1033,14 @@ function renderSoloSuppliesUI(myGold, completedWave) {
   const livesFull = soloProg.extraLives >= MAX_EXTRA_LIVES;
   const canLife = !livesFull && myGold >= lifeCost;
 
-  const slotCost = getSlotUnlockCost(soloProg.unlockedSlots);
-  const canUnlockSlot = soloProg.unlockedSlots < 6 && slotCost !== null && myGold >= slotCost;
+  if (randomMode) {
+    shopEditSlot = -1;
+  }
 
-  const slotsHtml = soloLoadout.map((id, idx) => {
+  const slotCost = getSlotUnlockCost(soloProg.unlockedSlots);
+  const canUnlockSlot = !randomMode && soloProg.unlockedSlots < 6 && slotCost !== null && myGold >= slotCost;
+
+  const slotsHtml = randomMode ? '' : soloLoadout.map((id, idx) => {
     const info = ARROWS[id] || ARROWS.default;
     const isFixed = idx === 0;
     const isLocked = idx >= soloProg.unlockedSlots;
@@ -1050,12 +1054,25 @@ function renderSoloSuppliesUI(myGold, completedWave) {
     `;
   }).join('');
 
-  const pickerHtml = shopEditSlot >= 1 && shopEditSlot < soloProg.unlockedSlots
+  const pickerHtml = !randomMode && shopEditSlot >= 1 && shopEditSlot < soloProg.unlockedSlots
     ? `<div class="shop-arrow-picker">${ARROW_ORDER.map((id) => {
         const info = ARROWS[id];
         return `<button type="button" class="shop-pick-arrow" data-shop-action="pick_arrow" data-arrow="${id}" title="${info.zhName}"><span class="p-icon">${arrowIconSVG(id)}</span><span class="p-name">${info.short}</span></button>`;
       }).join('')}</div>`
     : '';
+
+  const quiverHtml = randomMode ? '' : `
+    <div class="quiver-shop-wrap">
+      <div class="quiver-shop-head">
+        <span class="quiver-shop-title">出战箭槽（${soloProg.unlockedSlots}/6 · 第1槽固定普通箭，点击已解锁槽位可微调箭种）</span>
+        ${soloProg.unlockedSlots < 6
+          ? `<button type="button" class="btn primary small" data-shop-action="unlock_slot"${canUnlockSlot ? '' : ' disabled'}>解锁第 ${soloProg.unlockedSlots + 1} 槽 · ${slotCost}G</button>`
+          : '<span class="gold-badge">箭槽已全开</span>'}
+      </div>
+      <div class="quiver-shop-slots">${slotsHtml}</div>
+      ${pickerHtml}
+    </div>
+  `;
 
   ui.shopSoloSupplies.innerHTML = `
     <div class="supplies-top-row">
@@ -1074,16 +1091,7 @@ function renderSoloSuppliesUI(myGold, completedWave) {
         <button type="button" class="btn primary small" data-shop-action="buy_life"${canLife ? '' : ' disabled'}>${livesFull ? '已满' : `${lifeCost}G`}</button>
       </div>
     </div>
-    <div class="quiver-shop-wrap">
-      <div class="quiver-shop-head">
-        <span class="quiver-shop-title">出战箭槽（${soloProg.unlockedSlots}/6 · 第1槽固定普通箭，点击已解锁槽位可微调箭种）</span>
-        ${soloProg.unlockedSlots < 6
-          ? `<button type="button" class="btn primary small" data-shop-action="unlock_slot"${canUnlockSlot ? '' : ' disabled'}>解锁第 ${soloProg.unlockedSlots + 1} 槽 · ${slotCost}G</button>`
-          : '<span class="gold-badge">箭槽已全开</span>'}
-      </div>
-      <div class="quiver-shop-slots">${slotsHtml}</div>
-      ${pickerHtml}
-    </div>
+    ${quiverHtml}
   `;
 }
 
@@ -1406,7 +1414,7 @@ function handleHostShopAction(pid, action, itemId = null, extra = null) {
       world.syncGold(econ.gold);
       sfx.playShopBuy();
     }
-  } else if (action === 'unlock_slot' && econ.mode === 'solo' && soloProg) {
+  } else if (action === 'unlock_slot' && econ.mode === 'solo' && soloProg && !randomMode) {
     const res = unlockSoloArrowSlot(econ, soloProg);
     if (res.ok) {
       changed = true;
@@ -1415,13 +1423,13 @@ function handleHostShopAction(pid, action, itemId = null, extra = null) {
       renderArrowDock();
       sfx.playShopBuy();
     }
-  } else if (action === 'edit_slot' && econ.mode === 'solo' && soloProg) {
+  } else if (action === 'edit_slot' && econ.mode === 'solo' && soloProg && !randomMode) {
     const sl = Number(extra);
     if (sl >= 1 && sl < soloProg.unlockedSlots) {
       shopEditSlot = shopEditSlot === sl ? -1 : sl;
       changed = true;
     }
-  } else if (action === 'pick_arrow' && econ.mode === 'solo' && soloProg) {
+  } else if (action === 'pick_arrow' && econ.mode === 'solo' && soloProg && !randomMode) {
     if (shopEditSlot >= 1 && shopEditSlot < soloProg.unlockedSlots && ARROWS[itemId]) {
       soloLoadout[shopEditSlot] = itemId;
       world.setLoadout(0, soloLoadout, randomMode);
@@ -2774,8 +2782,9 @@ if (ui.shopSoloSupplies) {
   ui.shopSoloSupplies.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-shop-action]');
     if (!btn || btn.disabled || mode !== 'solo' || phase !== 'shop') return;
-    sfx.unlock();
     const action = btn.dataset.shopAction;
+    if (randomMode && (action === 'unlock_slot' || action === 'edit_slot' || action === 'pick_arrow')) return;
+    sfx.unlock();
     if (action === 'buy_bandage' || action === 'buy_life' || action === 'unlock_slot') {
       handleHostShopAction(0, action);
     } else if (action === 'edit_slot') {
