@@ -851,3 +851,167 @@ test('NetworkManager removes RTCPeerConnection listeners on explicit destroy and
   assert.equal(b.pc.count('iceconnectionstatechange'), 0);
   net2.destroy();
 });
+
+test('both stuck arrow caps evict oldest inactive first, protect active TNT/cracker/chainsaw, and fallback FIFO', () => {
+  const makeArrow = (id, type, overrides = {}) => ({
+    id,
+    type,
+    ownerId: 0,
+    targetBody: w.staticBodies[0],
+    targetArcherId: -1,
+    targetPart: '',
+    localX: 0,
+    localY: 0,
+    localAngle: 0,
+    visualScale: 1,
+    fuseElapsed: 0,
+    fuseRatio: 0,
+    tntTickAcc: 0,
+    activeTimer: type === 'chainsaw' ? 1.0 : type === 'cracker' ? 0.6 : 0,
+    grindAcc: 0,
+    ...overrides,
+  });
+
+  // 1) _stickArrow cap evicts oldest inactive (default and finished chainsaw) while keeping active TNT, cracker, running chainsaw
+  const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+  w.stuckArrows.push(
+    makeArrow(1, 'tnt'),
+    makeArrow(2, 'default'),
+    makeArrow(3, 'chainsaw', { activeTimer: 0 }), // inactive finished chainsaw
+    makeArrow(4, 'cracker'),
+    makeArrow(5, 'chainsaw', { activeTimer: 0.5 }), // active running chainsaw
+  );
+  for (let id = 6; id <= 25; id++) {
+    w.stuckArrows.push(makeArrow(id, 'default'));
+  }
+  assert.equal(w.stuckArrows.length, 25);
+
+  w._stickArrow({ id: 26, type: 'default', ownerId: 0, visualScale: 1 }, w.staticBodies[0], 300, 500, 0, -1, '');
+  assert.equal(w.stuckArrows.length, 25);
+  assert.equal(w.stuckArrows.some((s) => s.id === 2), false); // oldest inactive evicted
+  assert.equal(w.stuckArrows.some((s) => s.id === 1), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 3), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 4), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 5), true);
+
+  w._stickArrow({ id: 27, type: 'default', ownerId: 0, visualScale: 1 }, w.staticBodies[0], 300, 500, 0, -1, '');
+  assert.equal(w.stuckArrows.length, 25);
+  assert.equal(w.stuckArrows.some((s) => s.id === 3), false); // finished chainsaw evicted next
+  assert.equal(w.stuckArrows.some((s) => s.id === 1), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 4), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 5), true);
+
+  // 2) cleanupWorld cap uses the same inactive-first policy
+  w.stuckArrows.push(makeArrow(28, 'default'), makeArrow(29, 'default'));
+  w.cleanupWorld(0);
+  assert.equal(w.stuckArrows.length, 25);
+  assert.equal(w.stuckArrows.some((s) => s.id === 6), false);
+  assert.equal(w.stuckArrows.some((s) => s.id === 7), false);
+  assert.equal(w.stuckArrows.some((s) => s.id === 1), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 4), true);
+  assert.equal(w.stuckArrows.some((s) => s.id === 5), true);
+
+  // 3) FIFO fallback when all remaining arrows are active
+  w.stuckArrows = [];
+  for (let id = 1; id <= 25; id++) {
+    const type = id % 3 === 0 ? 'cracker' : id % 2 === 0 ? 'chainsaw' : 'tnt';
+    w.stuckArrows.push(makeArrow(id, type));
+  }
+  w._stickArrow({ id: 26, type: 'tnt', ownerId: 0, visualScale: 1 }, w.staticBodies[0], 300, 500, 0, -1, '');
+  assert.equal(w.stuckArrows.length, 25);
+  assert.equal(w.stuckArrows.some((s) => s.id === 1), false); // oldest active evicted FIFO
+  assert.equal(w.stuckArrows.some((s) => s.id === 26), true);
+
+  w.stuckArrows.push(makeArrow(27, 'cracker'));
+  w.cleanupWorld(0);
+  assert.equal(w.stuckArrows.length, 25);
+  assert.equal(w.stuckArrows.some((s) => s.id === 2), false); // next oldest active evicted FIFO
+  assert.equal(w.stuckArrows.some((s) => s.id === 27), true);
+});
+
+test('vampire heal feedback uses actual 0.1-precision HP delta with no phantom heals', () => {
+  const makeRenderer = () => new GameRenderer({
+    width: 1280,
+    height: 720,
+    getContext: () => ({}),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+  });
+  const hitVampire = (ownerStartHp, targetStartHp, baseDamage = 19) => {
+    const w = new PhysicsWorld({ mode: 'pvp', arenaIndex: 0 });
+    const [p0, p1] = w.archers;
+    p0.hp = ownerStartHp;
+    p1.hp = targetStartHp;
+    w._spawnArrow(p0, p1.parts.torso.position.x, p1.parts.torso.position.y, 0, 14, 'vampire', false, { draw: 1, baseDamage });
+    const ar = w.flyingArrows[w.flyingArrows.length - 1];
+    w._onArrowHit(ar, p1.parts.torso);
+    return { events: w.drainEvents(), ownerHp: p0.hp, targetHp: p1.hp };
+  };
+
+  // Full HP: deals damage and emits hit/blood_splat, NO vampire_drain
+  {
+    const { events, ownerHp, targetHp } = hitVampire(100, 100);
+    assert.equal(ownerHp, 100);
+    assert.ok(targetHp < 100);
+    assert.ok(events.some((e) => e.e === 'hit'));
+    assert.ok(events.some((e) => e.e === 'blood_splat'));
+    assert.equal(events.filter((e) => e.e === 'vampire_drain').length, 0);
+  }
+
+  // Near cap (99.6/100): emits amt 0.4 and renderer displays '+0.4 HP' + 4 orbs
+  {
+    const { events, ownerHp } = hitVampire(99.6, 100);
+    assert.equal(ownerHp, 100);
+    const drains = events.filter((e) => e.e === 'vampire_drain');
+    assert.equal(drains.length, 1);
+    assert.equal(drains[0].amt, 0.4);
+    const r = makeRenderer();
+    r.applyEvents(drains);
+    assert.equal(r.vampOrbs.length, 4);
+    assert.equal(r.texts.length, 1);
+    assert.equal(r.texts[0].text, '+0.4 HP');
+  }
+
+  // Sub-0.1 near cap (99.96/100): rounds to 100 with 0.0 actual delta -> NO vampire_drain
+  {
+    const { events, ownerHp } = hitVampire(99.96, 100);
+    assert.equal(ownerHp, 100);
+    assert.equal(events.filter((e) => e.e === 'vampire_drain').length, 0);
+  }
+
+  // Injured fractional heal: matches exact 0.1-precision HP delta
+  {
+    const { events, ownerHp } = hitVampire(50, 100, 19);
+    const actual = Math.round((ownerHp - 50) * 10) / 10;
+    const drains = events.filter((e) => e.e === 'vampire_drain');
+    assert.equal(drains.length, 1);
+    assert.equal(drains[0].amt, actual);
+    assert.ok(!Number.isInteger(actual));
+    const r = makeRenderer();
+    r.applyEvents(drains);
+    assert.equal(r.vampOrbs.length, 4);
+    assert.equal(r.texts[0].text, `+${actual.toFixed(1)} HP`);
+  }
+
+  // Injured capped heal (integer 25): formats without trailing .0
+  {
+    const { events, ownerHp } = hitVampire(50, 100, 60);
+    assert.equal(ownerHp, 75);
+    const drains = events.filter((e) => e.e === 'vampire_drain');
+    assert.equal(drains.length, 1);
+    assert.equal(drains[0].amt, 25);
+    const r = makeRenderer();
+    r.applyEvents(drains);
+    assert.equal(r.texts[0].text, '+25 HP');
+  }
+
+  // Direct renderer guard against zero or sub-0.1 drain events
+  {
+    const r = makeRenderer();
+    r.applyEvents([
+      { e: 'vampire_drain', p: 0, amt: 0, sx: 100, sy: 100, tx: 200, ty: 200 },
+      { e: 'vampire_drain', p: 0, amt: 0.04, sx: 100, sy: 100, tx: 200, ty: 200 },
+    ]);
+    assert.equal(r.vampOrbs.length, 0);
+    assert.equal(r.texts.length, 0);
+  }
+});

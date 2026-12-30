@@ -1319,7 +1319,7 @@ function handleEventsForAudioAndVFX(events) {
         sfx.playExplosion(Boolean(ev.big || (ev.r && ev.r >= 180)));
         break;
       case 'vampire_drain':
-        sfx.playVampire();
+        if (Math.round((Number(ev.amt) || 0) * 10) / 10 > 0) sfx.playVampire();
         break;
       case 'magnet_pull':
         sfx.playMagnet();
@@ -1371,24 +1371,62 @@ function handleEventsForAudioAndVFX(events) {
 
 // --- HUD Rendering ---
 
+const lastDotsValue = new WeakMap();
+const lastStatusPillKey = new WeakMap();
+const lastHudText = new WeakMap();
+
+function setTextIfChanged(el, text) {
+  if (!el) return;
+  const next = String(text);
+  if (lastHudText.get(el) === next) return;
+  lastHudText.set(el, next);
+  el.textContent = next;
+}
+
 function renderDots(el, wins) {
   if (!el) return;
+  const n = Math.max(0, Math.floor(Number(wins) || 0));
+  if (lastDotsValue.get(el) === n) return;
+  lastDotsValue.set(el, n);
   let html = '';
   for (let i = 0; i < BO5_WINS; i++) {
-    html += `<span class="bo5-dot${i < wins ? ' won' : ''}"></span>`;
+    html += `<span class="bo5-dot${i < n ? ' won' : ''}"></span>`;
   }
   el.innerHTML = html;
 }
 
+function clearDots(el) {
+  if (!el) return;
+  if (lastDotsValue.get(el) === null) return;
+  const hadDots = lastDotsValue.has(el) || Boolean(el.innerHTML);
+  lastDotsValue.set(el, null);
+  if (hadDots) el.innerHTML = '';
+}
+
 function renderStatusPills(el, p) {
-  if (!el || !p) return;
+  if (!el) return;
+  const poison = Boolean(p && p.ps > 0);
+  const electro = Boolean(p && p.el > 0);
+  const burn = Boolean(p && p.bn);
+  const balloon = Boolean(p && p.bc > 0);
+  const rapid = p && p.rs >= 2 ? p.rs : 0;
+  const exhausted = Boolean(p && p.ex);
+  const key = (poison || electro || burn || balloon || rapid || exhausted)
+    ? `${poison ? 1 : 0}|${electro ? 1 : 0}|${burn ? 1 : 0}|${balloon ? 1 : 0}|${rapid}|${exhausted ? 1 : 0}`
+    : '';
+  if (lastStatusPillKey.get(el) === key) return;
+  lastStatusPillKey.set(el, key);
+  if (!key) {
+    el.innerHTML = '';
+    return;
+  }
   const pills = [];
-  if (p.ps > 0) pills.push('<span class="status-pill poison">中毒</span>');
-  if (p.el > 0) pills.push('<span class="status-pill electro">电击</span>');
-  if (p.bn) pills.push('<span class="status-pill burn">灼烧</span>');
-  if (p.bc > 0) pills.push('<span class="status-pill balloon">浮空</span>');
-  if (p.rs >= 2) pills.push(`<span class="status-pill rapid">连射×${p.rs}</span>`);
-  if (p.ex) pills.push('<span class="status-pill exhausted">力竭</span>');
+  if (poison) pills.push('<span class="status-pill poison">中毒</span>');
+  if (electro) pills.push('<span class="status-pill electro">电击</span>');
+  if (burn) pills.push('<span class="status-pill burn">灼烧</span>');
+  if (balloon) pills.push('<span class="status-pill balloon">浮空</span>');
+  if (rapid) pills.push(`<span class="status-pill rapid">连射×${rapid}</span>`);
+  if (exhausted) pills.push('<span class="status-pill exhausted">力竭</span>');
   el.innerHTML = pills.join('');
 }
 
@@ -1940,8 +1978,8 @@ function updateHud(state) {
 
   if (ui.p1HpBar) ui.p1HpBar.style.width = `${Math.max(0, Math.min(100, (p1.hp / p1MaxHp) * 100))}%`;
   if (ui.p2HpBar) ui.p2HpBar.style.width = `${Math.max(0, Math.min(100, (p2.hp / p2MaxHp) * 100))}%`;
-  if (ui.p1HpText) ui.p1HpText.textContent = String(Math.max(0, Math.ceil(p1.hp)));
-  if (ui.p2HpText) ui.p2HpText.textContent = String(Math.max(0, Math.ceil(p2.hp)));
+  setTextIfChanged(ui.p1HpText, Math.max(0, Math.ceil(p1.hp)));
+  setTextIfChanged(ui.p2HpText, Math.max(0, Math.ceil(p2.hp)));
 
   if (ui.p1StBar) {
     ui.p1StBar.style.width = `${Math.max(0, Math.min(100, (p1.st / p1MaxSt) * 100))}%`;
@@ -1955,42 +1993,47 @@ function updateHud(state) {
     ui.p2StBar.parentElement?.classList.toggle('exhausted', Boolean(p2.ex));
     ui.p2StBar.parentElement?.classList.toggle('rapid-fatigue', !p2.ex && (p2.rs || 0) >= 2);
   }
-  if (ui.p1StText) ui.p1StText.textContent = String(Math.max(0, Math.floor(p1.st)));
-  if (ui.p2StText) ui.p2StText.textContent = String(Math.max(0, Math.floor(p2.st)));
+  setTextIfChanged(ui.p1StText, Math.max(0, Math.floor(p1.st)));
+  setTextIfChanged(ui.p2StText, Math.max(0, Math.floor(p2.st)));
 
   renderStatusPills(ui.p1Status, p1);
   renderStatusPills(ui.p2Status, p2);
   renderEquipStrip(ui.p1EquipStrip, p1.eq, 0);
   renderEquipStrip(ui.p2EquipStrip, p2.eq, 1);
 
-  if (ui.p1GoldText) ui.p1GoldText.textContent = `${Math.floor(p1.gd || 0)}G`;
+  setTextIfChanged(ui.p1GoldText, `${Math.floor(p1.gd || 0)}G`);
   if (ui.p1LivesBadge) {
     const lives = isSolo ? (p1.lv || 0) : 0;
     ui.p1LivesBadge.classList.toggle('hidden', !isSolo || lives <= 0);
-    if (isSolo && lives > 0) ui.p1LivesBadge.textContent = `♥×${lives}`;
+    if (isSolo && lives > 0) setTextIfChanged(ui.p1LivesBadge, `♥×${lives}`);
   }
   if (ui.p2GoldText) {
     ui.p2GoldText.classList.toggle('hidden', isSolo);
-    if (!isSolo) ui.p2GoldText.textContent = `${Math.floor(p2.gd || 0)}G`;
+    if (!isSolo) setTextIfChanged(ui.p2GoldText, `${Math.floor(p2.gd || 0)}G`);
   }
 
   if (ui.arenaLabel) {
     const arena = ARENAS[state.ai] || ARENAS.find((a) => a.id === state.m);
-    ui.arenaLabel.textContent = arena?.name || state.m || '';
+    setTextIfChanged(ui.arenaLabel, arena?.name || state.m || '');
   }
 
   if (isSolo) {
     if (ui.p1SideLabel) ui.p1SideLabel.classList.add('hidden');
     if (ui.p2SideLabel) ui.p2SideLabel.classList.add('hidden');
-    if (ui.p1Dots) ui.p1Dots.classList.add('hidden');
-    if (ui.p2Dots) ui.p2Dots.classList.add('hidden');
+    if (ui.p1Dots) {
+      ui.p1Dots.classList.add('hidden');
+      clearDots(ui.p1Dots);
+    }
+    if (ui.p2Dots) {
+      ui.p2Dots.classList.add('hidden');
+      clearDots(ui.p2Dots);
+    }
     if (ui.soloMeta) {
       ui.soloMeta.classList.remove('hidden');
       const rem = state.rm ?? 0;
       const tot = state.tm ?? 1;
       const metaText = `波次 ${state.wv || 1} · 剩余 ${rem}/${tot} · 击杀 ${state.kl || 0}`;
-      if (ui.soloMetaText) ui.soloMetaText.textContent = metaText;
-      else ui.soloMeta.textContent = metaText;
+      setTextIfChanged(ui.soloMetaText || ui.soloMeta, metaText);
       if (ui.soloModeTag) {
         ui.soloModeTag.classList.toggle('hidden', state.sp !== 'baby');
       }
@@ -2015,8 +2058,8 @@ function updateHud(state) {
             ui.bossHudAvatar.classList.add('hidden');
           }
         }
-        if (ui.bossHudName) ui.bossHudName.textContent = bi.n || 'BOSS';
-        if (ui.bossHudHpText) ui.bossHudHpText.textContent = `${Math.max(0, Math.ceil(bi.hp))} / ${Math.ceil(bi.mh)}`;
+        setTextIfChanged(ui.bossHudName, bi.n || 'BOSS');
+        setTextIfChanged(ui.bossHudHpText, `${Math.max(0, Math.ceil(bi.hp))} / ${Math.ceil(bi.mh)}`);
         if (ui.bossHudHpFill) {
           ui.bossHudHpFill.style.width = `${Math.max(0, Math.min(100, (bi.hp / bi.mh) * 100))}%`;
         }
@@ -2037,12 +2080,12 @@ function updateHud(state) {
     const p2Score = state.p2Score ?? state.sc?.[1] ?? 0;
     if (ui.p1SideLabel) {
       ui.p1SideLabel.classList.remove('hidden');
-      ui.p1SideLabel.textContent = localSide === 'p1' ? '你 (P1)' : '对手 (P1)';
+      setTextIfChanged(ui.p1SideLabel, localSide === 'p1' ? '你 (P1)' : '对手 (P1)');
       ui.p1SideLabel.classList.toggle('is-self', localSide === 'p1');
     }
     if (ui.p2SideLabel) {
       ui.p2SideLabel.classList.remove('hidden');
-      ui.p2SideLabel.textContent = localSide === 'p2' ? '你 (P2)' : '对手 (P2)';
+      setTextIfChanged(ui.p2SideLabel, localSide === 'p2' ? '你 (P2)' : '对手 (P2)');
       ui.p2SideLabel.classList.toggle('is-self', localSide === 'p2');
     }
     if (ui.p1Dots) {
@@ -2293,6 +2336,10 @@ function returnToLobby(notice = '') {
   if (ui.roomModal) ui.roomModal.classList.add('hidden');
   if (ui.p1SideLabel) ui.p1SideLabel.classList.add('hidden');
   if (ui.p2SideLabel) ui.p2SideLabel.classList.add('hidden');
+  clearDots(ui.p1Dots);
+  clearDots(ui.p2Dots);
+  renderStatusPills(ui.p1Status, null);
+  renderStatusPills(ui.p2Status, null);
   hideRoundBanner();
   if (ui.lobbyOverlay) ui.lobbyOverlay.classList.remove('hidden');
 
@@ -2478,23 +2525,36 @@ function buildInterpolatedState(now) {
   if (!currSnap) return null;
   if (!prevSnap) return currSnap;
   const alpha = Math.max(0, Math.min(1, (now - snapTime) / INTERP_WINDOW_MS));
-  const out = cloneSnap(currSnap);
+  const out = { ...currSnap };
 
-  for (let i = 0; i < 2; i++) {
-    const a = prevSnap.p?.[i];
-    const b = currSnap.p?.[i];
-    if (!a || !b || !Array.isArray(b.b) || !Array.isArray(a.b)) continue;
-    for (let j = 0; j < b.b.length; j++) {
-      if (!a.b[j] || !b.b[j]) continue;
-      out.p[i].b[j][0] = lerp(a.b[j][0], b.b[j][0], alpha);
-      out.p[i].b[j][1] = lerp(a.b[j][1], b.b[j][1], alpha);
-      out.p[i].b[j][2] = lerpAngle(a.b[j][2], b.b[j][2], alpha);
+  if (Array.isArray(currSnap.p) && Array.isArray(prevSnap.p)) {
+    let nextPlayers = null;
+    const limit = Math.min(2, currSnap.p.length, prevSnap.p.length);
+    for (let i = 0; i < limit; i++) {
+      const a = prevSnap.p[i];
+      const b = currSnap.p[i];
+      if (!a || !b || !Array.isArray(b.b) || !Array.isArray(a.b)) continue;
+      if (!nextPlayers) nextPlayers = currSnap.p.slice();
+      const nextBodies = b.b.map((part, j) => {
+        const oldPart = a.b[j];
+        if (!oldPart || !part) return part;
+        const nextPart = part.slice();
+        nextPart[0] = lerp(oldPart[0], part[0], alpha);
+        nextPart[1] = lerp(oldPart[1], part[1], alpha);
+        nextPart[2] = lerpAngle(oldPart[2], part[2], alpha);
+        return nextPart;
+      });
+      nextPlayers[i] = {
+        ...b,
+        b: nextBodies,
+        ag: lerpAngle(a.ag, b.ag, alpha),
+        pw: lerp(a.pw || 0, b.pw || 0, alpha),
+      };
     }
-    out.p[i].ag = lerpAngle(a.ag, b.ag, alpha);
-    out.p[i].pw = lerp(a.pw || 0, b.pw || 0, alpha);
+    if (nextPlayers) out.p = nextPlayers;
   }
 
-  if (Array.isArray(currSnap.ar) && Array.isArray(prevSnap.ar)) {
+  if (Array.isArray(currSnap.ar) && Array.isArray(prevSnap.ar) && currSnap.ar.length > 0 && prevSnap.ar.length > 0) {
     const prevArrows = new Map(prevSnap.ar.map((x) => [x[0], x]));
     out.ar = currSnap.ar.map((cur) => {
       const old = prevArrows.get(cur[0]);
@@ -2510,7 +2570,7 @@ function buildInterpolatedState(now) {
     });
   }
 
-  if (Array.isArray(currSnap.sa) && Array.isArray(prevSnap.sa)) {
+  if (Array.isArray(currSnap.sa) && Array.isArray(prevSnap.sa) && currSnap.sa.length > 0 && prevSnap.sa.length > 0) {
     const prevStuck = new Map(prevSnap.sa.map((x) => [x[0], x]));
     out.sa = currSnap.sa.map((cur) => {
       const old = prevStuck.get(cur[0]);
@@ -2523,7 +2583,7 @@ function buildInterpolatedState(now) {
     });
   }
 
-  if (Array.isArray(currSnap.hl) && Array.isArray(prevSnap.hl)) {
+  if (Array.isArray(currSnap.hl) && Array.isArray(prevSnap.hl) && currSnap.hl.length > 0 && prevSnap.hl.length > 0) {
     const prevHelmets = new Map(prevSnap.hl.map((x) => [x[0], x]));
     out.hl = currSnap.hl.map((cur) => {
       const old = prevHelmets.get(cur[0]);
@@ -2536,7 +2596,7 @@ function buildInterpolatedState(now) {
     });
   }
 
-  if (Array.isArray(currSnap.bl) && Array.isArray(prevSnap.bl)) {
+  if (Array.isArray(currSnap.bl) && Array.isArray(prevSnap.bl) && currSnap.bl.length > 0 && prevSnap.bl.length > 0) {
     const prevBalloons = new Map(prevSnap.bl.map((x) => [x[0], x]));
     out.bl = currSnap.bl.map((cur) => {
       const old = prevBalloons.get(cur[0]);
@@ -2550,7 +2610,7 @@ function buildInterpolatedState(now) {
     });
   }
 
-  if (Array.isArray(currSnap.ap) && Array.isArray(prevSnap.ap)) {
+  if (Array.isArray(currSnap.ap) && Array.isArray(prevSnap.ap) && currSnap.ap.length > 0 && prevSnap.ap.length > 0) {
     const prevApples = new Map(prevSnap.ap.map((x) => [x[0], x]));
     out.ap = currSnap.ap.map((cur) => {
       const old = prevApples.get(cur[0]);

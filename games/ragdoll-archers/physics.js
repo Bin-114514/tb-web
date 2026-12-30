@@ -171,6 +171,14 @@ function r2(n) {
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
 }
 
+function isActiveStuckArrow(s) {
+  if (!s) return false;
+  if (s.type === 'tnt') return (s.fuseElapsed || 0) < TNT_FUSE_DURATION;
+  if (s.type === 'cracker') return (s.fuseElapsed || 0) < CRACKER_SPLIT_DELAY;
+  if (s.type === 'chainsaw') return (s.activeTimer || 0) > 0;
+  return false;
+}
+
 function getArrowDef(id) {
   if (id && ARROWS && ARROWS[id]) return ARROWS[id];
   if (id && BOSS_ARROWS && BOSS_ARROWS[id]) return BOSS_ARROWS[id];
@@ -2509,17 +2517,21 @@ export class PhysicsWorld {
         const owner = this._getArcherById(arrow.ownerId);
         if (owner && owner.alive && dealt > 0) {
           const rawHeal = Math.min(25, dealt * 0.65);
-          const heal = Math.min(owner.stats.maxHp - owner.hp, rawHeal);
-          owner.hp = Math.min(owner.stats.maxHp, Math.round((owner.hp + rawHeal) * 10) / 10);
-          this.events.push({
-            e: 'vampire_drain',
-            p: owner.id,
-            amt: Math.round(heal > 0 ? heal : rawHeal),
-            sx: Math.round(hitX),
-            sy: Math.round(hitY),
-            tx: Math.round(owner.parts.torso.position.x),
-            ty: Math.round(owner.parts.torso.position.y),
-          });
+          const prevHp = owner.hp;
+          const nextHp = Math.min(owner.stats.maxHp, Math.round((prevHp + rawHeal) * 10) / 10);
+          owner.hp = nextHp;
+          const actualHeal = r1(nextHp - prevHp);
+          if (actualHeal > 0) {
+            this.events.push({
+              e: 'vampire_drain',
+              p: owner.id,
+              amt: actualHeal,
+              sx: Math.round(hitX),
+              sy: Math.round(hitY),
+              tx: Math.round(owner.parts.torso.position.x),
+              ty: Math.round(owner.parts.torso.position.y),
+            });
+          }
         }
       }
 
@@ -2581,6 +2593,17 @@ export class PhysicsWorld {
     this.M.Body.setAngularVelocity(arrow.body, (vx >= 0 ? -1 : 1) * 0.32);
   }
 
+  _enforceStuckArrowCap() {
+    while (this.stuckArrows.length > MAX_STUCK_ARROWS) {
+      const inactiveIdx = this.stuckArrows.findIndex((s) => !isActiveStuckArrow(s));
+      if (inactiveIdx !== -1) {
+        this.stuckArrows.splice(inactiveIdx, 1);
+      } else {
+        this.stuckArrows.shift();
+      }
+    }
+  }
+
   _stickArrow(arrow, targetBody, tipX, tipY, angle, targetArcherId = -1, targetPart = '') {
     const cx = tipX - Math.cos(angle) * 18;
     const cy = tipY - Math.sin(angle) * 18;
@@ -2603,9 +2626,7 @@ export class PhysicsWorld {
       grindAcc: 0,
     };
     this.stuckArrows.push(stuck);
-    while (this.stuckArrows.length > MAX_STUCK_ARROWS) {
-      this.stuckArrows.shift();
-    }
+    this._enforceStuckArrowCap();
   }
 
   _attachBalloon(targetBody, archerId, hitX, hitY) {
@@ -3747,9 +3768,7 @@ export class PhysicsWorld {
 
   cleanupWorld(dt) {
     // 1. Cap stuck arrows strictly at MAX_STUCK_ARROWS (25)
-    while (this.stuckArrows.length > MAX_STUCK_ARROWS) {
-      this.stuckArrows.shift();
-    }
+    this._enforceStuckArrowCap();
 
     // 2. Fade & purge dead enemy ragdolls after 2.5s (bodies + joints + shield + stuck arrows + balloons)
     for (let i = this.archers.length - 1; i >= 0; i--) {

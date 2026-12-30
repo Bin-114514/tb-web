@@ -842,6 +842,8 @@ export class GameRenderer {
           break;
         }
         case 'vampire_drain': {
+          const amt = Math.round((Number(ev.amt) || 0) * 10) / 10;
+          if (amt <= 0) break;
           const count = 4;
           for (let i = 0; i < count; i++) {
             this.vampOrbs.push({
@@ -856,9 +858,8 @@ export class GameRenderer {
               r: 4 + Math.random() * 2.5,
             });
           }
-          if (ev.amt) {
-            this.texts.push({ x: ev.tx, y: ev.ty - 34, text: `+${Math.round(ev.amt)} HP`, color: '#fb7185', size: 17, life: 0.85, maxLife: 0.85 });
-          }
+          const label = Number.isInteger(amt) ? String(amt) : amt.toFixed(1);
+          this.texts.push({ x: ev.tx, y: ev.ty - 34, text: `+${label} HP`, color: '#fb7185', size: 17, life: 0.85, maxLife: 0.85 });
           break;
         }
         case 'magnet_pull': {

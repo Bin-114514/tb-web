@@ -760,3 +760,250 @@ test('PvP net pill and countdown DOM do not rewrite on unchanged frames', async 
   assert.equal(netText.writes, netWritesStalled);
   assert.equal(cdSub.writes, cdSubStalled);
 });
+
+test('buildInterpolatedState skips JSON cloning, isolates ingested snapshots, and preserves fields & wraparound interpolation', async () => {
+  const game = await loadGame();
+  const res = game.run(`
+    const src1 = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1,
+      sc: [1, 0], xp: [[10, 20]],
+      p: [
+        { hp: 90, st: 80, al: 1, ag: Math.PI - 0.1, pw: 0.2, eq: [1, 0, 0], b: [[100, 200, Math.PI - 0.1, 'extra-a']] },
+        { hp: 85, st: 75, al: 1, ag: 0.2, pw: 0.4, eq: [0, 1, 50], b: [[500, 210, 0.2, 'extra-b']] },
+      ],
+      ar: [[10, 100, 50, Math.PI - 0.1, 'axe', 0, Math.PI - 0.2, 1]],
+      sa: [[20, 200, 60, -Math.PI + 0.1, 'default', 0, 0, 1]],
+      hl: [[30, 300, 70, Math.PI - 0.1, 1, 0]],
+      bl: [[40, 400, 80, 410, 120, 2, 17]],
+      ap: [[50, 500, 90, 'red_apple', 0.5]],
+    };
+    applyClientSnapshot(src1);
+    // Mutating caller-owned snapshot after ingestion must not mutate stored snapshots
+    src1.sc[0] = 99;
+    src1.p[0].b[0][0] = 9999;
+
+    const src2 = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1,
+      sc: [1, 0], xp: [[10, 20]],
+      p: [
+        { hp: 88, st: 76, al: 1, ag: -Math.PI + 0.1, pw: 0.6, eq: [1, 0, 0], b: [[120, 220, -Math.PI + 0.1, 'extra-a2']] },
+        { hp: 85, st: 75, al: 1, ag: 0.6, pw: 0.8, eq: [0, 1, 50], b: [[520, 230, 0.6, 'extra-b2']] },
+      ],
+      ar: [[10, 140, 70, -Math.PI + 0.1, 'axe', 0, -Math.PI + 0.2, 1]],
+      sa: [[20, 240, 80, Math.PI - 0.1, 'default', 0, 0, 1]],
+      hl: [[30, 340, 90, -Math.PI + 0.1, 1, 0]],
+      bl: [[40, 440, 100, 430, 140, 2, 17]],
+      ap: [[50, 540, 110, 'red_apple', 0.4]],
+    };
+    applyClientSnapshot(src2);
+    const prevRef = prevSnap;
+    const currRef = currSnap;
+    const prevBodyX = prevRef.p[0].b[0][0];
+    const currBodyX = currRef.p[0].b[0][0];
+
+    let parseCalls = 0;
+    let stringifyCalls = 0;
+    const origParse = JSON.parse;
+    const origStringify = JSON.stringify;
+    JSON.parse = (...args) => { parseCalls += 1; return origParse(...args); };
+    JSON.stringify = (...args) => { stringifyCalls += 1; return origStringify(...args); };
+    let out;
+    try {
+      out = buildInterpolatedState(snapTime + INTERP_WINDOW_MS * 0.5);
+    } finally {
+      JSON.parse = origParse;
+      JSON.stringify = origStringify;
+    }
+
+    // Empty arrays skip cloning and remain shared references
+    const emptySrc = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0],
+      p: [{ hp: 100, st: 100, al: 1, ag: 0, pw: 0, eq: [0], b: [[10, 20, 0]] }],
+      ar: [], sa: [], hl: [], bl: [], ap: [],
+    };
+    applyClientSnapshot(emptySrc);
+    applyClientSnapshot(emptySrc);
+    const emptyOut = buildInterpolatedState(snapTime + INTERP_WINDOW_MS * 0.5);
+
+    ({
+      parseCalls,
+      stringifyCalls,
+      isolatedAtIngest: prevRef.sc[0] === 1 && prevBodyX === 100,
+      uninterpShared: out.sc === currRef.sc && out.xp === currRef.xp && out.p[0].eq === currRef.p[0].eq,
+      emptyShared: emptyOut.ar === currSnap.ar && emptyOut.sa === currSnap.sa && emptyOut.hl === currSnap.hl && emptyOut.bl === currSnap.bl && emptyOut.ap === currSnap.ap,
+      noMutatePrevCurr: prevRef.p[0].b[0][0] === prevBodyX && currRef.p[0].b[0][0] === currBodyX && currRef.ar[0][1] === 140,
+      p0Body: out.p[0].b[0],
+      p0Ag: out.p[0].ag,
+      p0Pw: out.p[0].pw,
+      ar0: out.ar[0],
+      sa0: out.sa[0],
+      hl0: out.hl[0],
+      bl0: out.bl[0],
+      ap0: out.ap[0],
+    });
+  `);
+
+  assert.equal(res.parseCalls, 0);
+  assert.equal(res.stringifyCalls, 0);
+  assert.equal(res.isolatedAtIngest, true);
+  assert.equal(res.uninterpShared, true);
+  assert.equal(res.emptyShared, true);
+  assert.equal(res.noMutatePrevCurr, true);
+
+  // Body part interpolated + extra field preserved
+  assert.equal(res.p0Body[0], 110);
+  assert.equal(res.p0Body[1], 210);
+  assert.ok(Math.abs(Math.sin(res.p0Body[2])) < 1e-8 && Math.cos(res.p0Body[2]) < 0);
+  assert.equal(res.p0Body[3], 'extra-a2');
+  assert.ok(Math.abs(Math.sin(res.p0Ag)) < 1e-8 && Math.cos(res.p0Ag) < 0);
+  assert.ok(Math.abs(res.p0Pw - 0.4) < 1e-8);
+
+  // Flying arrow pos, angle wraparound, spin wraparound
+  assert.equal(res.ar0[1], 120);
+  assert.equal(res.ar0[2], 60);
+  assert.ok(Math.abs(Math.sin(res.ar0[3])) < 1e-8 && Math.cos(res.ar0[3]) < 0);
+  assert.ok(Math.abs(Math.sin(res.ar0[6])) < 1e-8 && Math.cos(res.ar0[6]) < 0);
+
+  // Stuck arrow, helmet, balloon, apple
+  assert.equal(res.sa0[1], 220);
+  assert.equal(res.sa0[2], 70);
+  assert.ok(Math.abs(Math.sin(res.sa0[3])) < 1e-8 && Math.cos(res.sa0[3]) < 0);
+  assert.equal(res.hl0[1], 320);
+  assert.equal(res.hl0[2], 80);
+  assert.ok(Math.abs(Math.sin(res.hl0[3])) < 1e-8 && Math.cos(res.hl0[3]) < 0);
+  assert.deepEqual([...res.bl0.slice(1, 5)], [420, 90, 420, 130]);
+  assert.deepEqual([...res.ap0.slice(1, 3)], [520, 100]);
+});
+
+test('HUD skips unchanged dots/status/text DOM rewrites, handles rapid stacks, and clears cleanly across mode changes', async () => {
+  const watchProp = (el, prop, initial = '') => {
+    let val = el[prop] ?? initial;
+    let writes = 0;
+    Object.defineProperty(el, prop, {
+      configurable: true,
+      get() { return val; },
+      set(next) { val = next; writes += 1; },
+    });
+    return { get writes() { return writes; }, get value() { return val; } };
+  };
+
+  const game = await loadGame();
+  const w = {
+    p1Dots: watchProp(game.element('p1Dots'), 'innerHTML'),
+    p2Dots: watchProp(game.element('p2Dots'), 'innerHTML'),
+    p1Status: watchProp(game.element('p1Status'), 'innerHTML'),
+    p2Status: watchProp(game.element('p2Status'), 'innerHTML'),
+    p1HpText: watchProp(game.element('p1HpText'), 'textContent'),
+    p2HpText: watchProp(game.element('p2HpText'), 'textContent'),
+    p1StText: watchProp(game.element('p1StText'), 'textContent'),
+    p2StText: watchProp(game.element('p2StText'), 'textContent'),
+    p1GoldText: watchProp(game.element('p1GoldText'), 'textContent'),
+    p2GoldText: watchProp(game.element('p2GoldText'), 'textContent'),
+  };
+
+  const makeSnap = (overrides = {}) => ({
+    t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1,
+    sc: [1, 2], w: -1, mw: -1,
+    p: [
+      { hp: 80.2, mh: 100, st: 55.9, ms: 100, al: 1, gd: 45, eq: [], ps: 0, el: 0, bn: 0, bc: 0, rs: 0, ex: 0 },
+      { hp: 90.0, mh: 100, st: 60.1, ms: 100, al: 1, gd: 30, eq: [], ps: 1, el: 0, bn: 0, bc: 0, rs: 0, ex: 0 },
+    ],
+    ...overrides,
+  });
+  game.run('globalThis.__makeSnap = ' + makeSnap.toString());
+
+  // First PvP frame writes once
+  game.run("mode = 'host'; updateHud(globalThis.__makeSnap())");
+  assert.equal(w.p1Dots.writes, 1);
+  assert.equal(w.p2Dots.writes, 1);
+  assert.equal(w.p1Status.writes, 1);
+  assert.equal(w.p1Status.value, '');
+  assert.ok(w.p2Status.value.includes('中毒'));
+  assert.equal(w.p1HpText.value, '81');
+  assert.equal(w.p1StText.value, '55');
+  assert.equal(w.p1GoldText.value, '45G');
+  assert.equal(w.p2GoldText.value, '30G');
+
+  const snapCounts = () => Object.fromEntries(Object.entries(w).map(([k, v]) => [k, v.writes]));
+  const c1 = snapCounts();
+
+  // Repeated unchanged frame + fractional HP/stamina rounding to same integer -> 0 writes
+  game.run(`
+    const s = globalThis.__makeSnap();
+    updateHud(s);
+    s.p[0].hp = 80.8; // ceil still 81
+    s.p[0].st = 55.1; // floor still 55
+    s.p[0].rs = 1;    // rapid < 2 does not render pill
+    updateHud(s);
+  `);
+  assert.deepEqual(snapCounts(), c1);
+
+  // Rapid stack transitions: 1 -> 2 writes, repeated 2 skips, 2 -> 3 writes, 3 -> 0 clears
+  game.run('const s2 = globalThis.__makeSnap(); s2.p[0].rs = 2; updateHud(s2);');
+  assert.equal(w.p1Status.writes, c1.p1Status + 1);
+  assert.ok(w.p1Status.value.includes('连射×2'));
+  game.run('const s2b = globalThis.__makeSnap(); s2b.p[0].rs = 2; updateHud(s2b);');
+  assert.equal(w.p1Status.writes, c1.p1Status + 1);
+  game.run('const s3 = globalThis.__makeSnap(); s3.p[0].rs = 3; updateHud(s3);');
+  assert.equal(w.p1Status.writes, c1.p1Status + 2);
+  assert.ok(w.p1Status.value.includes('连射×3'));
+  game.run('const s0 = globalThis.__makeSnap(); s0.p[0].rs = 0; updateHud(s0);');
+  assert.equal(w.p1Status.writes, c1.p1Status + 3);
+  assert.equal(w.p1Status.value, '');
+
+  // Score change updates only the changed player's BO5 dots
+  game.run('const sc = globalThis.__makeSnap(); sc.sc = [2, 2]; updateHud(sc);');
+  assert.equal(w.p1Dots.writes, c1.p1Dots + 1);
+  assert.equal(w.p2Dots.writes, c1.p2Dots);
+
+  // HP/stamina/gold change updates only the changed text node
+  game.run('const g = globalThis.__makeSnap(); g.sc = [2, 2]; g.p[0].hp = 79.9; g.p[0].gd = 60; updateHud(g);');
+  assert.equal(w.p1HpText.writes, c1.p1HpText + 1);
+  assert.equal(w.p1HpText.value, '80');
+  assert.equal(w.p1GoldText.writes, c1.p1GoldText + 1);
+  assert.equal(w.p1GoldText.value, '60G');
+  assert.equal(w.p2HpText.writes, c1.p2HpText);
+  assert.equal(w.p2GoldText.writes, c1.p2GoldText);
+
+  // PvP -> Solo clears BO5 dots and skips rewrites on subsequent Solo frames
+  game.run("mode = 'solo'; const so = globalThis.__makeSnap({ md: 'solo' }); updateHud(so);");
+  assert.equal(w.p1Dots.value, '');
+  assert.equal(w.p2Dots.value, '');
+  const cSolo = snapCounts();
+  game.run("updateHud(globalThis.__makeSnap({ md: 'solo' }));");
+  assert.equal(w.p1Dots.writes, cSolo.p1Dots);
+  assert.equal(w.p2Dots.writes, cSolo.p2Dots);
+
+  // Solo -> PvP re-renders 3 BO5 dots cleanly
+  game.run("mode = 'host'; const pv = globalThis.__makeSnap({ sc: [1, 0] }); updateHud(pv);");
+  assert.equal((w.p1Dots.value.match(/bo5-dot/g) || []).length, 3);
+  assert.equal((w.p1Dots.value.match(/won/g) || []).length, 1);
+  assert.equal((w.p2Dots.value.match(/bo5-dot/g) || []).length, 3);
+  assert.equal((w.p2Dots.value.match(/won/g) || []).length, 0);
+
+  // returnToLobby clears dots and status pills cleanly
+  game.run('const ps = globalThis.__makeSnap({ sc: [1, 0] }); ps.p[0].ps = 1; ps.p[1].el = 1; updateHud(ps); returnToLobby();');
+  assert.equal(w.p1Dots.value, '');
+  assert.equal(w.p2Dots.value, '');
+  assert.equal(w.p1Status.value, '');
+  assert.equal(w.p2Status.value, '');
+});
+
+test('handleEventsForAudioAndVFX plays vampire SFX only for positive 0.1-precision heal', async () => {
+  const game = await loadGame();
+  const calls = game.run(`
+    let n = 0;
+    sfx.playVampire = () => { n += 1; };
+    handleEventsForAudioAndVFX([
+      { e: 'vampire_drain', p: 0, amt: 0, sx: 100, sy: 100, tx: 200, ty: 200 },
+      { e: 'vampire_drain', p: 0, amt: 0.04, sx: 100, sy: 100, tx: 200, ty: 200 },
+    ]);
+    const zeroCalls = n;
+    handleEventsForAudioAndVFX([
+      { e: 'vampire_drain', p: 0, amt: 0.4, sx: 100, sy: 100, tx: 200, ty: 200 },
+    ]);
+    ({ zeroCalls, totalCalls: n });
+  `);
+  assert.equal(calls.zeroCalls, 0);
+  assert.equal(calls.totalCalls, 1);
+});
