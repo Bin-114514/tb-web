@@ -339,6 +339,9 @@ export const ARENAS = [
   },
 ];
 
+// Mirror-symmetric 3-platform arena indices used exclusively for fair PvP rotation.
+export const PVP_ARENA_INDICES = [0, 4];
+
 export const PICKUP_TYPES = [
   'red_apple',
   'green_apple',

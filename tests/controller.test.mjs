@@ -88,3 +88,163 @@ test('disconnect result stops host simulation and round transitions', async () =
   assert.equal(game.run('world.tick'), tick);
   assert.equal(game.timers.size, 0);
 });
+
+test('online shop countdown updates timer only without rebuilding buttons (Host & Client)', async () => {
+  const watchInnerHTML = (el) => {
+    let html = '';
+    let writes = 0;
+    Object.defineProperty(el, 'innerHTML', {
+      configurable: true,
+      get() { return html; },
+      set(val) { html = val; writes += 1; },
+    });
+    return { get writes() { return writes; }, get html() { return html; } };
+  };
+
+  // Host
+  const host = await loadGame();
+  const hostGrid = watchInnerHTML(host.element('shopGrid'));
+  host.run('startHostMatch()');
+  assert.equal(hostGrid.writes, 1);
+  assert.equal(host.element('shopTimer').textContent, '10s');
+  // Step ~2.1s of countdown ticks without changing gold/ready/equip
+  host.run('for (let i = 0; i < 42; i++) frame(lastFrameMs + 50)');
+  assert.equal(host.element('shopTimer').textContent, '8s');
+  assert.equal(hostGrid.writes, 1);
+  // Purchasing updates shop grid and records ownership
+  host.run("handleHostShopAction(0, 'buy', 'helmet')");
+  assert.equal(host.run('econ.equip[0].helmet'), true);
+  assert.equal(hostGrid.writes, 2);
+  // Both ready closes shop into combat
+  host.run("handleHostShopAction(0, 'ready'); handleHostShopAction(1, 'ready')");
+  assert.equal(host.run('phase'), 'combat');
+  assert.ok(host.element('shopModal').classList.contains('hidden'));
+  // Rematch resets cleanly and rebuilds shop
+  host.run("world.scores[0] = 2; world._finishRound(0, 'win'); resetMatchHost()");
+  assert.equal(host.run('phase'), 'shop');
+  assert.equal(host.run('world.scores[0]'), 0);
+  assert.equal(hostGrid.writes, 3);
+
+  // Client
+  const client = await loadGame();
+  const clientGrid = watchInnerHTML(client.element('shopGrid'));
+  client.run(`
+    const initShop = {
+      mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+      gold: [45, 45], equip: [createEmptyEquip(), createEmptyEquip()],
+      ready: [false, false], countdown: 10, incomeNote: ['', ''],
+    };
+    net.onMessage({ t: 'init', snap: { t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1, p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }] }, shop: initShop });
+  `);
+  assert.equal(clientGrid.writes, 1);
+  assert.equal(client.element('shopTimer').textContent, '10s');
+  // Countdown-only updates mutate timer text only
+  client.run(`
+    const tickShop = (cd) => ({
+      mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+      gold: [45, 45], equip: [createEmptyEquip(), createEmptyEquip()],
+      ready: [false, false], countdown: cd, incomeNote: ['', ''],
+    });
+    net.onMessage({ t: 'shop_state', shop: tickShop(9) });
+    net.onMessage({ t: 'shop_state', shop: tickShop(8) });
+  `);
+  assert.equal(client.element('shopTimer').textContent, '8s');
+  assert.equal(clientGrid.writes, 1);
+  // Opponent ready updates status without rebuilding local shop grid
+  client.run(`
+    net.onMessage({
+      t: 'shop_state',
+      shop: {
+        mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+        gold: [45, 45], equip: [createEmptyEquip(), createEmptyEquip()],
+        ready: [true, false], countdown: 7, incomeNote: ['', ''],
+      },
+    });
+  `);
+  assert.equal(client.element('shopTimer').textContent, '7s');
+  assert.equal(clientGrid.writes, 1);
+  // Client purchase rebuilds shop grid
+  client.run(`
+    const bought = createEmptyEquip(); bought.helmet = true;
+    net.onMessage({
+      t: 'shop_state',
+      shop: {
+        mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+        gold: [45, 5], equip: [createEmptyEquip(), bought],
+        ready: [true, false], countdown: 6, incomeNote: ['', ''],
+      },
+    });
+  `);
+  assert.equal(clientGrid.writes, 2);
+  // Reset rebuilds shop cleanly
+  client.run(`
+    net.onMessage({
+      t: 'reset',
+      shop: {
+        mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+        gold: [45, 45], equip: [createEmptyEquip(), createEmptyEquip()],
+        ready: [false, false], countdown: 10, incomeNote: ['', ''],
+      },
+    });
+  `);
+  assert.equal(client.element('shopTimer').textContent, '10s');
+  assert.equal(clientGrid.writes, 3);
+});
+
+test('shop ignores Escape pause and clears residual pause on shop open and combat entry', async () => {
+  const pressEsc = (game) => game.run("handleKeyDown({ code: 'Escape', preventDefault() {} })");
+
+  // Host
+  const host = await loadGame();
+  host.run('startHostMatch()');
+  pressEsc(host);
+  assert.equal(host.run('paused'), false);
+  assert.ok(host.element('pauseModal').classList.contains('hidden'));
+
+  host.run('setPaused(true)');
+  assert.equal(host.run('paused'), true);
+  host.run('closeShopAndStartRoundHost()');
+  assert.equal(host.run('paused'), false);
+  assert.ok(host.element('pauseModal').classList.contains('hidden'));
+
+  host.run('setPaused(true)');
+  assert.equal(host.run('paused'), true);
+  host.run('openShopHost(false)');
+  assert.equal(host.run('paused'), false);
+  assert.ok(host.element('pauseModal').classList.contains('hidden'));
+
+  // Client
+  const client = await loadGame();
+  client.run(`
+    const shop = {
+      mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+      gold: [45, 45], equip: [createEmptyEquip(), createEmptyEquip()],
+      ready: [false, false], countdown: 10, incomeNote: ['', ''],
+    };
+    net.onMessage({ t: 'init', snap: { t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1, p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }] }, shop });
+  `);
+  pressEsc(client);
+  assert.equal(client.run('paused'), false);
+  assert.ok(client.element('pauseModal').classList.contains('hidden'));
+
+  client.run('setPaused(true)');
+  assert.equal(client.run('paused'), true);
+  client.run(`
+    net.onMessage({
+      t: 'shop_state',
+      shop: {
+        mode: 'pvp', round: 1, arenaIndex: 0, scores: [0, 0],
+        gold: [45, 45], equip: [createEmptyEquip(), createEmptyEquip()],
+        ready: [false, false], countdown: 9, incomeNote: ['', ''],
+      },
+    });
+  `);
+  assert.equal(client.run('paused'), false);
+  assert.ok(client.element('pauseModal').classList.contains('hidden'));
+
+  client.run('setPaused(true)');
+  assert.equal(client.run('paused'), true);
+  client.run("net.onMessage({ t: 'shop_end' })");
+  assert.equal(client.run('paused'), false);
+  assert.ok(client.element('pauseModal').classList.contains('hidden'));
+});

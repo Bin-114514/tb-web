@@ -512,6 +512,8 @@ let shopStateClient = null;
 let roundSettledKey = '';
 let lastShopTickBroadcast = 0;
 let lastShopSecondShown = -1;
+let lastShopRenderKey = '';
+let lastShopGridKey = '';
 const lastEquipStripKey = ['', ''];
 let renderState = null;
 let prevSnap = null;
@@ -1006,6 +1008,7 @@ function buildShopPayload() {
   return {
     mode: econ.mode,
     round: world ? world.round : 1,
+    arenaIndex: world ? world.arenaIndex : 0,
     wave: world ? world.wave : 1,
     nextWave: world ? world.wave + 1 : 2,
     scores: world ? [world.scores[0], world.scores[1]] : [0, 0],
@@ -1113,8 +1116,44 @@ function renderSoloStatsUI(myGold) {
   }).join('');
 }
 
+function renderShopTimer(shop) {
+  if (!ui.shopTimer || !shop) return;
+  const isPvp = shop.mode === 'pvp';
+  if (isPvp && typeof shop.countdown === 'number') {
+    ui.shopTimer.classList.remove('hidden');
+    ui.shopTimer.textContent = `${Math.max(0, shop.countdown)}s`;
+    ui.shopTimer.classList.toggle('urgent', shop.countdown <= 3);
+  } else {
+    ui.shopTimer.classList.add('hidden');
+  }
+}
+
+function getPvpShopKey(shop, me, myGold, myEquip) {
+  if (!shop || shop.mode !== 'pvp') return '';
+  const arenaIdx = shop.arenaIndex ?? world?.arenaIndex ?? currSnap?.ai ?? renderState?.ai ?? 0;
+  return JSON.stringify([
+    me,
+    shop.round || 1,
+    arenaIdx,
+    shop.scores?.[0] || 0,
+    shop.scores?.[1] || 0,
+    myGold,
+    Math.floor(shop.gold?.[me === 0 ? 1 : 0] || 0),
+    Boolean(shop.ready?.[0]),
+    Boolean(shop.ready?.[1]),
+    shop.incomeNote?.[me] || '',
+    myEquip,
+  ]);
+}
+
+function getPvpShopGridKey(shop, me, myGold, myEquip) {
+  if (!shop || shop.mode !== 'pvp') return '';
+  return JSON.stringify([me, myGold, myEquip]);
+}
+
 function renderShopUI(shop) {
   if (!ui.shopModal || !shop) return;
+  renderShopTimer(shop);
   const me = localPlayerId();
   const opp = me === 0 ? 1 : 0;
   const isPvp = shop.mode === 'pvp';
@@ -1123,12 +1162,18 @@ function renderShopUI(shop) {
   const oppGold = Math.floor(shop.gold?.[opp] || 0);
   const note = shop.incomeNote?.[me] || '';
 
+  const pvpKey = isPvp ? getPvpShopKey(shop, me, myGold, myEquip) : '';
+  if (pvpKey && pvpKey === lastShopRenderKey && isModalOpen(ui.shopModal)) {
+    return;
+  }
+  lastShopRenderKey = pvpKey;
+
   if (ui.shopTitle) {
     ui.shopTitle.textContent = isPvp ? '战前补给商店' : '波次整备商店';
   }
   if (ui.shopSubtitle) {
     if (isPvp) {
-      const nextArena = ARENAS[world?.arenaIndex ?? renderState?.ai ?? 0]?.name || '';
+      const nextArena = ARENAS[shop.arenaIndex ?? world?.arenaIndex ?? currSnap?.ai ?? renderState?.ai ?? 0]?.name || '';
       ui.shopSubtitle.textContent = `第 ${shop.round || 1} 回合${nextArena ? ' · ' + nextArena : ''} · 选择本局装备`;
     } else {
       const nw = shop.nextWave || (shop.wave || 1) + 1;
@@ -1140,15 +1185,6 @@ function renderShopUI(shop) {
     ui.shopScore.textContent = isPvp
       ? `比分 ${shop.scores?.[0] || 0} : ${shop.scores?.[1] || 0}`
       : `波次 ${shop.wave || 1}`;
-  }
-  if (ui.shopTimer) {
-    if (isPvp && typeof shop.countdown === 'number') {
-      ui.shopTimer.classList.remove('hidden');
-      ui.shopTimer.textContent = `${Math.max(0, shop.countdown)}s`;
-      ui.shopTimer.classList.toggle('urgent', shop.countdown <= 3);
-    } else {
-      ui.shopTimer.classList.add('hidden');
-    }
   }
   if (ui.shopGold) {
     ui.shopGold.textContent = `${myGold}G`;
@@ -1201,50 +1237,54 @@ function renderShopUI(shop) {
   }
 
   if (ui.shopGrid && showGearGrid) {
-    ui.shopGrid.innerHTML = EQUIPMENT_ORDER.map((id) => {
-      const item = EQUIPMENT[id];
-      const owned = Boolean(myEquip[id]);
-      let durBlock = '';
-      let btnHtml = '';
+    const gridKey = isPvp ? getPvpShopGridKey(shop, me, myGold, myEquip) : '';
+    if (!isPvp || gridKey !== lastShopGridKey || !isModalOpen(ui.shopModal)) {
+      lastShopGridKey = gridKey;
+      ui.shopGrid.innerHTML = EQUIPMENT_ORDER.map((id) => {
+        const item = EQUIPMENT[id];
+        const owned = Boolean(myEquip[id]);
+        let durBlock = '';
+        let btnHtml = '';
 
-      if ((id === 'chestplate' || id === 'buckler') && owned) {
-        const isChest = id === 'chestplate';
-        const hp = isChest ? myEquip.chestplateHp : myEquip.bucklerHp;
-        const maxHp = isChest ? CHESTPLATE_MAX_DURABILITY : BUCKLER_MAX_DURABILITY;
-        const repairCost = isChest ? CHESTPLATE_REPAIR_COST : BUCKLER_REPAIR_COST;
-        const pct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
-        const fillCls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
-        durBlock = `
-          <div class="shop-dur-wrap">
-            <div class="shop-dur-label">耐久 ${hp} / ${maxHp}</div>
-            <div class="shop-dur-track"><div class="shop-dur-fill${fillCls}" style="width:${pct}%"></div></div>
+        if ((id === 'chestplate' || id === 'buckler') && owned) {
+          const isChest = id === 'chestplate';
+          const hp = isChest ? myEquip.chestplateHp : myEquip.bucklerHp;
+          const maxHp = isChest ? CHESTPLATE_MAX_DURABILITY : BUCKLER_MAX_DURABILITY;
+          const repairCost = isChest ? CHESTPLATE_REPAIR_COST : BUCKLER_REPAIR_COST;
+          const pct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
+          const fillCls = pct < 35 ? ' low' : pct < 60 ? ' warn' : '';
+          durBlock = `
+            <div class="shop-dur-wrap">
+              <div class="shop-dur-label">耐久 ${hp} / ${maxHp}</div>
+              <div class="shop-dur-track"><div class="shop-dur-fill${fillCls}" style="width:${pct}%"></div></div>
+            </div>
+          `;
+          if (hp < maxHp) {
+            const canRep = isChest ? canRepairChestplate(myGold, myEquip) : canRepairBuckler(myGold, myEquip);
+            btnHtml = `<button type="button" class="btn shop-buy-btn repair" data-shop-action="repair" data-item="${id}"${canRep ? '' : ' disabled'}>修复 ${repairCost}G</button>`;
+          } else {
+            btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 (满耐久)</button>`;
+          }
+        } else if (owned) {
+          btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 ✓</button>`;
+        } else {
+          const affordable = canBuyEquip(myGold, myEquip, id);
+          btnHtml = `<button type="button" class="btn primary shop-buy-btn" data-shop-action="buy" data-item="${id}"${affordable ? '' : ' disabled'}>购买 ${item.price}G</button>`;
+        }
+
+        return `
+          <div class="shop-item${owned ? ' owned' : ''}">
+            <div class="shop-item-icon" style="border-color:${owned ? item.color : ''}">${drawEquipIconSVG(id)}</div>
+            <div class="shop-item-name">${item.zhName}</div>
+            <div class="shop-item-price">${item.price}G</div>
+            <div class="shop-item-stat">${item.statsText}</div>
+            <div class="shop-item-desc">${item.desc}</div>
+            ${durBlock}
+            ${btnHtml}
           </div>
         `;
-        if (hp < maxHp) {
-          const canRep = isChest ? canRepairChestplate(myGold, myEquip) : canRepairBuckler(myGold, myEquip);
-          btnHtml = `<button type="button" class="btn shop-buy-btn repair" data-shop-action="repair" data-item="${id}"${canRep ? '' : ' disabled'}>修复 ${repairCost}G</button>`;
-        } else {
-          btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 (满耐久)</button>`;
-        }
-      } else if (owned) {
-        btnHtml = `<button type="button" class="btn ghost shop-buy-btn" disabled>已装备 ✓</button>`;
-      } else {
-        const affordable = canBuyEquip(myGold, myEquip, id);
-        btnHtml = `<button type="button" class="btn primary shop-buy-btn" data-shop-action="buy" data-item="${id}"${affordable ? '' : ' disabled'}>购买 ${item.price}G</button>`;
-      }
-
-      return `
-        <div class="shop-item${owned ? ' owned' : ''}">
-          <div class="shop-item-icon" style="border-color:${owned ? item.color : ''}">${drawEquipIconSVG(id)}</div>
-          <div class="shop-item-name">${item.zhName}</div>
-          <div class="shop-item-price">${item.price}G</div>
-          <div class="shop-item-stat">${item.statsText}</div>
-          <div class="shop-item-desc">${item.desc}</div>
-          ${durBlock}
-          ${btnHtml}
-        </div>
-      `;
-    }).join('');
+      }).join('');
+    }
   }
   if (ui.shopHint) {
     ui.shopHint.textContent = isPvp
@@ -1270,6 +1310,9 @@ function renderShopUI(shop) {
 function openShopHost(broadcast = true) {
   if (!econ || !world) return;
   phase = 'shop';
+  clearPause();
+  lastShopRenderKey = '';
+  lastShopGridKey = '';
   shopEditSlot = -1;
   cancelLocalDrag(false);
   resetCrouch();
@@ -1296,6 +1339,9 @@ function openShopHost(broadcast = true) {
 function closeShopAndStartRoundHost() {
   if (phase !== 'shop') return;
   phase = 'combat';
+  clearPause();
+  lastShopRenderKey = '';
+  lastShopGridKey = '';
   shopEditSlot = -1;
   shopReady = [false, false];
   cancelLocalDrag(false);
@@ -1674,6 +1720,7 @@ function updateHud(state) {
 
 function advanceNextRound() {
   if (!world) return;
+  clearPause();
   roundBannerKey = '';
   cancelLocalDrag(false);
   hideRoundBanner();
@@ -1705,6 +1752,11 @@ function updateRematchText() {
   } else {
     ui.rematchStatus.textContent = '';
   }
+}
+
+function clearPause() {
+  paused = false;
+  if (ui.pauseModal) ui.pauseModal.classList.add('hidden');
 }
 
 function setPaused(nextPaused) {
@@ -1749,7 +1801,9 @@ function returnToLobby(notice = '') {
   net.destroy();
   mode = 'lobby';
   phase = 'combat';
-  paused = false;
+  clearPause();
+  lastShopRenderKey = '';
+  lastShopGridKey = '';
   world = null;
   econ = null;
   soloProg = null;
@@ -1888,6 +1942,9 @@ function startHostMatch() {
 function resetMatchHost() {
   if (!world) return;
   clearRoundTimer();
+  clearPause();
+  lastShopRenderKey = '';
+  lastShopGridKey = '';
   victoryShown = false;
   roundBannerKey = '';
   roundSettledKey = '';
@@ -2164,7 +2221,9 @@ net.onMessage = (msg) => {
     if (msg.t === 'init') {
       clearRoundTimer();
       mode = 'client';
-      paused = false;
+      clearPause();
+      lastShopRenderKey = '';
+      lastShopGridKey = '';
       victoryShown = false;
       roundBannerKey = '';
       activeSlot = 0;
@@ -2198,12 +2257,19 @@ net.onMessage = (msg) => {
       applyClientSnapshot(msg);
     } else if (msg.t === 'shop_state') {
       phase = 'shop';
+      clearPause();
       cancelLocalDrag(false);
       resetCrouch();
       setTouchControlsVisible(false);
       hideRoundBanner();
       const prevGold = shopStateClient?.gold?.[1];
       shopStateClient = msg.shop;
+      if (msg.snap && currSnap && (msg.snap.rd !== currSnap.rd || msg.snap.ai !== currSnap.ai)) {
+        prevSnap = null;
+        currSnap = null;
+        renderer.clearEffects();
+        renderer.clearDecals();
+      }
       if (msg.snap) applyClientSnapshot(msg.snap);
       if (msg.shop) {
         if (typeof prevGold === 'number' && msg.shop.gold?.[1] < prevGold) {
@@ -2214,6 +2280,9 @@ net.onMessage = (msg) => {
       }
     } else if (msg.t === 'shop_end') {
       phase = 'combat';
+      clearPause();
+      lastShopRenderKey = '';
+      lastShopGridKey = '';
       cancelLocalDrag(false);
       resetCrouch();
       roundBannerKey = '';
@@ -2230,6 +2299,7 @@ net.onMessage = (msg) => {
         applyClientSnapshot(msg.snap);
       }
     } else if (msg.t === 'round') {
+      clearPause();
       roundBannerKey = '';
       cancelLocalDrag(false);
       hideRoundBanner();
@@ -2244,6 +2314,9 @@ net.onMessage = (msg) => {
       }
     } else if (msg.t === 'reset') {
       clearRoundTimer();
+      clearPause();
+      lastShopRenderKey = '';
+      lastShopGridKey = '';
       victoryShown = false;
       roundBannerKey = '';
       roundSettledKey = '';
@@ -2392,7 +2465,7 @@ if (typeof ResizeObserver === 'function' && ui.stage) {
 
 // --- Keyboard & Wheel Controls ---
 
-window.addEventListener('keydown', (e) => {
+function handleKeyDown(e) {
   const tag = e.target?.tagName;
   const typing = tag === 'INPUT' || tag === 'TEXTAREA';
 
@@ -2401,7 +2474,7 @@ window.addEventListener('keydown', (e) => {
       if (isModalOpen(ui.roomModal)) ui.btnCloseRoom.click();
       return;
     }
-    if (!isModalOpen(ui.victoryModal)) {
+    if (!isModalOpen(ui.victoryModal) && phase !== 'shop' && !isModalOpen(ui.shopModal)) {
       e.preventDefault();
       setPaused(!paused);
     }
@@ -2429,7 +2502,9 @@ window.addEventListener('keydown', (e) => {
       selectSlot(idx, true);
     }
   }
-});
+}
+
+window.addEventListener('keydown', handleKeyDown);
 
 window.addEventListener('keyup', (e) => {
   if (e.code === 'KeyS' || e.code === 'ArrowDown') {
@@ -2554,7 +2629,10 @@ if (ui.btnJumpP2) {
   });
 }
 
-if (ui.btnPause) ui.btnPause.addEventListener('click', () => setPaused(!paused));
+if (ui.btnPause) ui.btnPause.addEventListener('click', () => {
+  if (phase === 'shop' || isModalOpen(ui.shopModal) || isModalOpen(ui.victoryModal)) return;
+  setPaused(!paused);
+});
 if (ui.btnResume) ui.btnResume.addEventListener('click', () => setPaused(false));
 if (ui.btnPauseLobby) ui.btnPauseLobby.addEventListener('click', () => {
   if ((mode === 'host' || mode === 'client') && !victoryShown && net.connected) {

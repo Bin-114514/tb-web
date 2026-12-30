@@ -27,6 +27,7 @@ import {
   DEFAULT_LOADOUT,
   ARROWS,
   ARENAS,
+  PVP_ARENA_INDICES,
   arrowSpeedFromPower,
   bodyToWorldOffset,
 } from './arrows.js';
@@ -206,6 +207,22 @@ function wrapArenaIndex(idx) {
   return ((n % len) + len) % len;
 }
 
+function normalizeArenaIndex(mode, idx) {
+  if (mode !== 'pvp') return wrapArenaIndex(idx);
+  const pool = Array.isArray(PVP_ARENA_INDICES) && PVP_ARENA_INDICES.length > 0 ? PVP_ARENA_INDICES : [0];
+  const n = Number.isFinite(idx) ? Math.floor(idx) : 0;
+  const wrapped = wrapArenaIndex(n);
+  if (pool.includes(wrapped)) return wrapped;
+  return pool[((n % pool.length) + pool.length) % pool.length];
+}
+
+function nextArenaIndex(mode, currentIdx) {
+  if (mode !== 'pvp') return wrapArenaIndex(currentIdx + 1);
+  const pool = Array.isArray(PVP_ARENA_INDICES) && PVP_ARENA_INDICES.length > 0 ? PVP_ARENA_INDICES : [0];
+  const pos = pool.indexOf(currentIdx);
+  return pool[pos === -1 ? 0 : (pos + 1) % pool.length];
+}
+
 function worldToBodyLocal(body, wx, wy, wAngle = 0) {
   const dx = wx - body.position.x;
   const dy = wy - body.position.y;
@@ -268,7 +285,7 @@ export class PhysicsWorld {
 
     this.mode = mode === 'pvp' ? 'pvp' : 'solo';
     this.soloPreset = this.mode === 'solo' && soloPreset === 'baby' ? 'baby' : 'standard';
-    this.arenaIndex = wrapArenaIndex(arenaIndex);
+    this.arenaIndex = normalizeArenaIndex(this.mode, arenaIndex);
     this.loadouts = [
       normalizeLoadout(loadouts?.[0]),
       normalizeLoadout(loadouts?.[1]),
@@ -406,7 +423,9 @@ export class PhysicsWorld {
       this.soloPreset = 'standard';
     }
     if (options.arenaIndex !== undefined) {
-      this.arenaIndex = wrapArenaIndex(options.arenaIndex);
+      this.arenaIndex = normalizeArenaIndex(this.mode, options.arenaIndex);
+    } else {
+      this.arenaIndex = normalizeArenaIndex(this.mode, this.arenaIndex);
     }
     if (Array.isArray(options.loadouts)) {
       if (options.loadouts[0]) this.loadouts[0] = normalizeLoadout(options.loadouts[0]);
@@ -467,9 +486,9 @@ export class PhysicsWorld {
     }
     this.round += 1;
     if (arenaIndex !== undefined && arenaIndex !== null) {
-      this.arenaIndex = wrapArenaIndex(arenaIndex);
+      this.arenaIndex = normalizeArenaIndex(this.mode, arenaIndex);
     } else {
-      this.arenaIndex = wrapArenaIndex(this.arenaIndex + 1);
+      this.arenaIndex = nextArenaIndex(this.mode, this.arenaIndex);
     }
     this._setupRound();
   }
@@ -556,6 +575,8 @@ export class PhysicsWorld {
     this.winner = -1;
     this.winnerSide = null;
     this.winReason = '';
+    this._inStep = false;
+    this._pvpDeathReasons = ['', ''];
     this.hitstopTimer = 0;
     this.slowMoTimer = 0;
     this.slowMoFactor = 1;
@@ -1912,16 +1933,31 @@ export class PhysicsWorld {
     return wasDrawing;
   }
 
-  _resolveDeferredPvpOutcome(reason = '同归于尽') {
+  _winLabelFromReason(reason) {
+    return reason === 'cliff'
+      ? '坠入深渊'
+      : reason === 'headshot'
+        ? '爆头绝杀'
+        : reason === 'explosion'
+          ? '爆破终结'
+          : reason === 'chainsaw'
+            ? '电锯终结'
+            : reason === 'laser'
+              ? '激光切割'
+              : '击倒获胜';
+  }
+
+  _resolveDeferredPvpOutcome(fallbackReason = '') {
     if (this.mode !== 'pvp' || this.winner !== -1) return;
     const p0Alive = Boolean(this.archers?.[0]?.alive);
     const p1Alive = Boolean(this.archers?.[1]?.alive);
     if (!p0Alive && !p1Alive) {
-      this._finishRound(2, reason === 'cliff' ? '同归于尽 · 坠渊' : '同归于尽');
+      const bothCliff = this._pvpDeathReasons[0] === 'cliff' && this._pvpDeathReasons[1] === 'cliff';
+      this._finishRound(2, bothCliff || fallbackReason === 'cliff' ? '同归于尽 · 坠渊' : '同归于尽');
     } else if (!p0Alive) {
-      this._finishRound(1, reason === 'cliff' ? '坠入深渊' : '爆破终结');
+      this._finishRound(1, this._winLabelFromReason(this._pvpDeathReasons[0] || fallbackReason));
     } else if (!p1Alive) {
-      this._finishRound(0, reason === 'cliff' ? '坠入深渊' : '爆破终结');
+      this._finishRound(0, this._winLabelFromReason(this._pvpDeathReasons[1] || fallbackReason));
     }
   }
 
@@ -2039,21 +2075,13 @@ export class PhysicsWorld {
         return dealt;
       }
 
-      if (this.winner === -1 && !(opts.deferWinCheck && this.mode === 'pvp')) {
+      if (this.mode === 'pvp' && (target.id === 0 || target.id === 1) && !this._pvpDeathReasons[target.id]) {
+        this._pvpDeathReasons[target.id] = reason || 'arrow';
+      }
+
+      if (this.winner === -1 && !((opts.deferWinCheck || this._inStep) && this.mode === 'pvp')) {
         const winId = target.id === 0 ? 1 : 0;
-        const label =
-          reason === 'cliff'
-            ? '坠入深渊'
-            : reason === 'headshot'
-              ? '爆头绝杀'
-              : reason === 'explosion'
-                ? '爆破终结'
-                : reason === 'chainsaw'
-                  ? '电锯终结'
-                  : reason === 'laser'
-                    ? '激光切割'
-                    : '击倒获胜';
-        this._finishRound(winId, label);
+        this._finishRound(winId, this._winLabelFromReason(reason));
       }
     }
     return dealt;
@@ -2744,7 +2772,7 @@ export class PhysicsWorld {
         this._triggerExplosion(b.x, b.y, BOMB_EXPLOSION_RADIUS, BOMB_MAX_DMG, BOMB_MAX_FORCE, depth + 1, { upForce: -0.018, stunMax: 0.5 });
       }
     }
-    if (depth === 0) {
+    if (depth === 0 && !this._inStep) {
       this._resolveDeferredPvpOutcome('explosion');
     }
   }
@@ -3776,86 +3804,94 @@ export class PhysicsWorld {
     }
 
     // Slow-Mo time dilation: engine steps at FIXED_DT * 0.25 during slow-mo.
-    if (this.slowMoTimer > 0) {
-      this.slowMoTimer = Math.max(0, this.slowMoTimer - realDt);
-      this.slowMoFactor = this.slowMoTimer > 0 ? 0.25 : 1;
-    } else {
-      this.slowMoFactor = 1;
-    }
-
-    const simMs = FIXED_DT * 1000 * this.slowMoFactor;
-    const dt = FIXED_DT * this.slowMoFactor;
-    this.time += dt;
-
-    if (useAI) this._updateAI(dt);
-
-    for (const a of this.archers) {
-      if (a.removed) continue;
-      const inp = this.inputsById.get(a.id) || { crouch: false, aim: false, ang: a.aimAngle, pwr: 0 };
-      this._updateArcherState(a, inp, dt);
-    }
-
-    for (const arrow of this.flyingArrows) {
-      if (arrow.removed) continue;
-      arrow.prevX = arrow.body.position.x;
-      arrow.prevY = arrow.body.position.y;
-      if (arrow.type !== 'axe' && !arrow.deflected) {
-        const { x: vx, y: vy } = arrow.body.velocity;
-        if (vx * vx + vy * vy > 0.08) {
-          this.M.Body.setAngle(arrow.body, Math.atan2(vy, vx));
-        }
+    this._inStep = true;
+    try {
+      if (this.slowMoTimer > 0) {
+        this.slowMoTimer = Math.max(0, this.slowMoTimer - realDt);
+        this.slowMoFactor = this.slowMoTimer > 0 ? 0.25 : 1;
+      } else {
+        this.slowMoFactor = 1;
       }
-    }
 
-    this._updateBalloons(dt);
-    this._clampVelocities();
-    this.M.Engine.update(this.engine, simMs);
-    this._updateSpecialFlyingArrows(dt);
-    this._updateStuckArrows(dt);
-    this._updateMiniCrackers(dt);
-    this._updatePickups(dt);
-    this.cleanupWorld(dt);
+      const simMs = FIXED_DT * 1000 * this.slowMoFactor;
+      const dt = FIXED_DT * this.slowMoFactor;
+      this.time += dt;
 
-    // Cleanup flying arrows outside invisible outer screen edges / abyss / timeout
-    for (let i = this.flyingArrows.length - 1; i >= 0; i--) {
-      const arrow = this.flyingArrows[i];
-      arrow.life += dt;
-      const { x, y } = arrow.body.position;
-      if (
-        arrow.removed ||
-        arrow.life > 6.5 ||
-        y > ABYSS_Y + 90 ||
-        x < -120 ||
-        x > WORLD_W + 120 ||
-        !Number.isFinite(x) ||
-        !Number.isFinite(y)
-      ) {
-        this._removeFlyingArrow(arrow);
-        this.flyingArrows.splice(i, 1);
-      }
-    }
+      if (useAI) this._updateAI(dt);
 
-    // Cleanup dropped helmets fallen into abyss
-    for (let i = this.droppedHelmets.length - 1; i >= 0; i--) {
-      const h = this.droppedHelmets[i];
-      if (h.body.position.y > ABYSS_Y + 120 || h.body.position.x < -160 || h.body.position.x > WORLD_W + 160) {
-        this.M.Composite.remove(this.engine.world, h.body);
-        this.droppedHelmets.splice(i, 1);
-      }
-    }
-
-    // Ring-out / abyss check (Solo P1 revive rescue check inside _applyDamage)
-    if (this.winner === -1) {
       for (const a of this.archers) {
-        if (a.alive && !a.removed && a.parts.torso.position.y > ABYSS_Y) {
-          if (a.id === 0 && this.mode === 'solo' && (a.extraLives || 0) > 0) {
-            this._triggerRevive(a);
-          } else {
-            this._applyDamage(a, 999, a.parts.torso.position.x, WORLD_H - 20, 'cliff', { deferWinCheck: this.mode === 'pvp' });
+        if (a.removed) continue;
+        const inp = this.inputsById.get(a.id) || { crouch: false, aim: false, ang: a.aimAngle, pwr: 0 };
+        this._updateArcherState(a, inp, dt);
+      }
+
+      for (const arrow of this.flyingArrows) {
+        if (arrow.removed) continue;
+        arrow.prevX = arrow.body.position.x;
+        arrow.prevY = arrow.body.position.y;
+        if (arrow.type !== 'axe' && !arrow.deflected) {
+          const { x: vx, y: vy } = arrow.body.velocity;
+          if (vx * vx + vy * vy > 0.08) {
+            this.M.Body.setAngle(arrow.body, Math.atan2(vy, vx));
           }
         }
       }
-      this._resolveDeferredPvpOutcome('cliff');
+
+      this._updateBalloons(dt);
+      this._clampVelocities();
+      this.M.Engine.update(this.engine, simMs);
+      this._updateSpecialFlyingArrows(dt);
+      this._updateStuckArrows(dt);
+      this._updateMiniCrackers(dt);
+      this._updatePickups(dt);
+      this.cleanupWorld(dt);
+
+      // Cleanup flying arrows outside invisible outer screen edges / abyss / timeout
+      for (let i = this.flyingArrows.length - 1; i >= 0; i--) {
+        const arrow = this.flyingArrows[i];
+        arrow.life += dt;
+        const { x, y } = arrow.body.position;
+        if (
+          arrow.removed ||
+          arrow.life > 6.5 ||
+          y > ABYSS_Y + 90 ||
+          x < -120 ||
+          x > WORLD_W + 120 ||
+          !Number.isFinite(x) ||
+          !Number.isFinite(y)
+        ) {
+          this._removeFlyingArrow(arrow);
+          this.flyingArrows.splice(i, 1);
+        }
+      }
+
+      // Cleanup dropped helmets fallen into abyss
+      for (let i = this.droppedHelmets.length - 1; i >= 0; i--) {
+        const h = this.droppedHelmets[i];
+        if (h.body.position.y > ABYSS_Y + 120 || h.body.position.x < -160 || h.body.position.x > WORLD_W + 160) {
+          this.M.Composite.remove(this.engine.world, h.body);
+          this.droppedHelmets.splice(i, 1);
+        }
+      }
+
+      // Ring-out / abyss check (Solo P1 revive rescue check inside _applyDamage)
+      if (this.winner === -1) {
+        for (const a of this.archers) {
+          if (a.alive && !a.removed && a.parts.torso.position.y > ABYSS_Y) {
+            if (a.id === 0 && this.mode === 'solo' && (a.extraLives || 0) > 0) {
+              this._triggerRevive(a);
+            } else {
+              this._applyDamage(a, 999, a.parts.torso.position.x, WORLD_H - 20, 'cliff', { deferWinCheck: this.mode === 'pvp' });
+            }
+          }
+        }
+      }
+
+      if (this.mode === 'pvp' && this.winner === -1) {
+        this._resolveDeferredPvpOutcome();
+      }
+    } finally {
+      this._inStep = false;
     }
   }
 
