@@ -1269,3 +1269,92 @@ test('GameRenderer caches bossHudBar offset and skips per-frame getBoundingClien
     globalThis.document = prevDoc;
   }
 });
+
+test('NetworkManager grants a single wake-up grace window after background return without infinite renewal (#6)', () => {
+  const setup = () => {
+    const net = new NetworkManager();
+    let now = 1000;
+    net._now = () => now;
+    const sent = [];
+    const disconnects = [];
+    const conn = new Connection();
+    conn.send = (msg) => sent.push(msg);
+    conn.open = true;
+    net.onDisconnect = (info) => disconnects.push(info);
+    net._bindConn(conn, net._sessionId, true);
+    const setNow = (t) => { now = t; };
+    return { net, conn, sent, disconnects, setNow };
+  };
+
+  // Scenario A: Wake at 14000 -> no immediate timeout at 14010; pong at 14200 clears grace & keeps alive
+  {
+    const a = setup();
+    a.net._lastHeardAt = 1000;
+    a.setNow(1000);
+    assert.equal(a.net.handleVisibilityChange(true, 1000), false);
+    a.sent.length = 0;
+
+    a.setNow(14000);
+    assert.equal(a.net.handleVisibilityChange(false, 14000), true);
+    const wakePing = a.sent.find((m) => m.t === 'ping');
+    assert.ok(wakePing);
+
+    a.setNow(14010);
+    a.net.tickLiveness(14010);
+    assert.equal(a.net.connected, true);
+    assert.equal(a.disconnects.length, 0);
+
+    a.setNow(14200);
+    a.conn.emit('data', { t: 'pong', sid: wakePing.sid, seq: wakePing.seq });
+    assert.equal(a.net.connected, true);
+    assert.equal(a.net.linkState, 'healthy');
+    assert.equal(a.net.rttMs, 200);
+    assert.equal(a.net._wakeGraceUntil, 0);
+    assert.equal(a.net._wakeGraceUsed, false);
+
+    a.setNow(16900);
+    a.net.tickLiveness(16900);
+    assert.equal(a.net.connected, true);
+    a.net.destroy();
+  }
+
+  // Scenario B: No response after wake -> repeated visibility toggles cannot extend grace -> timeout at 16900
+  {
+    const b = setup();
+    b.net._lastHeardAt = 1000;
+    b.net.handleVisibilityChange(true, 1000);
+    b.net.handleVisibilityChange(false, 14000);
+    const graceUntil = b.net._wakeGraceUntil;
+    assert.equal(graceUntil, 16800);
+
+    b.net.tickLiveness(14010);
+    assert.equal(b.net.connected, true);
+
+    // Toggling hidden -> visible again without pong MUST NOT renew _wakeGraceUntil
+    b.net.handleVisibilityChange(true, 15000);
+    b.net.handleVisibilityChange(false, 15500);
+    assert.equal(b.net._wakeGraceUntil, graceUntil);
+
+    b.net.tickLiveness(16900);
+    assert.equal(b.net.connected, false);
+    assert.equal(b.disconnects.length, 1);
+    assert.equal(b.disconnects[0].reason, 'timeout');
+    assert.equal(b.net._wakeGraceUntil, 0);
+    assert.equal(b.net._wasHidden, false);
+    assert.equal(b.net._wakeGraceUsed, false);
+    b.net.destroy();
+  }
+
+  // Scenario C: destroy() clears all wake-grace state cleanly
+  {
+    const c = setup();
+    c.net._lastHeardAt = 1000;
+    c.net.handleVisibilityChange(true, 1000);
+    c.net.handleVisibilityChange(false, 14000);
+    assert.ok(c.net._wakeGraceUntil > 0);
+    c.net.destroy();
+    assert.equal(c.net._wakeGraceUntil, 0);
+    assert.equal(c.net._wasHidden, false);
+    assert.equal(c.net._wakeGraceUsed, false);
+  }
+});

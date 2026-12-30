@@ -1275,3 +1275,191 @@ test('applyClientSnapshot clones first snapshot once and strips ev without mutat
   assert.equal(res.handledFirstEvent, 12);
   assert.equal(res.handledSecondEvent, 8);
 });
+
+test('symmetric PvP background pause handles client hide, dual hide, countdown freeze, and resets (#1)', async () => {
+  // 1) Client reports visibility changes, clears drag/crouch, and preserves #5 countdown freeze deduction
+  const client = await loadGame();
+  const cRes = client.run(`
+    let fakeNow = 1000;
+    performance.now = () => fakeNow;
+    const sent = [];
+    net.connected = true;
+    net.conn = { open: true };
+    net.send = (msg) => sent.push(msg);
+    const snap = {
+      t: 'st', md: 'pvp', ai: 0, m: 'twin_pillars', rd: 1, sc: [0, 0], w: -1, mw: -1,
+      p: [{ hp: 100, st: 100, al: 1, gd: 45, eq: [] }, { hp: 100, st: 100, al: 1, gd: 45, eq: [] }],
+    };
+    net.onMessage({ t: 'init', snap });
+    net.rttMs = 0;
+    net.onMessage({ t: 'round_countdown', remMs: 2600, paused: false, snap });
+    fakeNow = 1900;
+    drag.active = true; drag.pointerId = 1; drag.power = 0.7;
+    keyCrouchHeld = true; syncCrouch();
+    document.hidden = true;
+    document.visibilityState = 'hidden';
+    document.dispatch('visibilitychange');
+    const hiddenVis = sent.find((m) => m.t === 'client_vis' && m.hidden === true);
+    const frozenOnHide = isPvpClientFrozen();
+    const dragAfterHide = drag.active;
+    const crouchAfterHide = keys.crouch;
+    const remAfterHide = clientCountdownRemMs;
+    const numAfterHide = ui.pvpCountdownNumber.textContent;
+    const waitTitleHidden = ui.pvpWaitTitle.textContent;
+
+    // Return to foreground after 13s while countdown stays deducted
+    fakeNow = 14900;
+    sent.length = 0;
+    document.hidden = false;
+    document.visibilityState = 'visible';
+    document.dispatch('visibilitychange');
+    const visibleVis = sent.find((m) => m.t === 'client_vis' && m.hidden === false);
+    const frozenAfterReturn = isPvpClientFrozen();
+    const remAfterReturn = clientCountdownRemMs;
+    const numAfterReturn = ui.pvpCountdownNumber.textContent;
+
+    // Remote client_hidden echo clears on reset
+    net.onMessage({ t: 'link_pause', paused: true, reason: 'client_hidden' });
+    const waitTitleRemoteEcho = ui.pvpWaitTitle.textContent;
+    net.onMessage({ t: 'reset', snap });
+    ({
+      hasHiddenVis: Boolean(hiddenVis),
+      frozenOnHide,
+      dragAfterHide,
+      crouchAfterHide,
+      remAfterHide,
+      numAfterHide,
+      waitTitleHidden,
+      hasVisibleVis: Boolean(visibleVis),
+      frozenAfterReturn,
+      remAfterReturn,
+      numAfterReturn,
+      waitTitleRemoteEcho,
+      remotePausedAfterReset: pvpRemotePaused,
+      remoteReasonAfterReset: pvpRemotePauseReason,
+      overlayHiddenAfterReset: ui.pvpWaitOverlay.classList.contains('hidden'),
+    });
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(cRes)), {
+    hasHiddenVis: true,
+    frozenOnHide: true,
+    dragAfterHide: false,
+    crouchAfterHide: false,
+    remAfterHide: 1700,
+    numAfterHide: '2',
+    waitTitleHidden: '你已切出，对局已暂停',
+    hasVisibleVis: true,
+    frozenAfterReturn: false,
+    remAfterReturn: 1700,
+    numAfterReturn: '2',
+    waitTitleRemoteEcho: '你已切出，对局已暂停',
+    remotePausedAfterReset: false,
+    remoteReasonAfterReset: '',
+    overlayHiddenAfterReset: true,
+  });
+
+  // 2) Host freezes on client_vis, merges dual-hide symmetrically, and clears on reset/disconnect/lobby
+  const host = await loadGame();
+  const hRes = host.run(`
+    const sent = [];
+    net.connected = true;
+    net.conn = { open: true };
+    net.send = (msg) => sent.push(msg);
+    startHostMatch();
+    closeShopAndStartRoundHost();
+    const tickStart = world.tick;
+
+    // Client hides -> host freezes and broadcasts link_pause(client_hidden)
+    net.onMessage({ t: 'client_vis', hidden: true });
+    const frozenOnClientHide = isPvpHostFrozen();
+    const pauseMsg1 = sent.filter((m) => m.t === 'link_pause').at(-1);
+    const waitTitleClientHide = ui.pvpWaitTitle.textContent;
+    frame(lastFrameMs + 50);
+    const tickWhileClientHidden = world.tick;
+
+    // Host also hides -> reason becomes host_hidden, stays frozen
+    document.hidden = true;
+    document.visibilityState = 'hidden';
+    document.dispatch('visibilitychange');
+    const frozenBothHidden = isPvpHostFrozen();
+    const pauseMsgBoth = sent.filter((m) => m.t === 'link_pause').at(-1);
+
+    // Only host returns -> MUST stay frozen with reason updated back to client_hidden
+    document.hidden = false;
+    document.visibilityState = 'visible';
+    document.dispatch('visibilitychange');
+    const frozenOnlyHostBack = isPvpHostFrozen();
+    const pauseMsgOnlyHostBack = sent.filter((m) => m.t === 'link_pause').at(-1);
+
+    // Client returns -> unfreezes and broadcasts paused: false
+    net.onMessage({ t: 'client_vis', hidden: false });
+    const frozenBothBack = isPvpHostFrozen();
+    const pauseMsgResume = sent.filter((m) => m.t === 'link_pause').at(-1);
+
+    // Reverse order: both hide, only client returns -> stays frozen as host_hidden
+    document.hidden = true;
+    document.visibilityState = 'hidden';
+    document.dispatch('visibilitychange');
+    net.onMessage({ t: 'client_vis', hidden: true });
+    net.onMessage({ t: 'client_vis', hidden: false });
+    const frozenOnlyClientBack = isPvpHostFrozen();
+    const pauseReasonOnlyClientBack = lastHostPauseReason;
+    document.hidden = false;
+    document.visibilityState = 'visible';
+    document.dispatch('visibilitychange');
+
+    // Reset clears pvpClientHidden
+    net.onMessage({ t: 'client_vis', hidden: true });
+    const beforeResetHidden = pvpClientHidden;
+    resetMatchHost();
+    const afterResetHidden = pvpClientHidden;
+
+    // Disconnect clears pvpClientHidden
+    net.onMessage({ t: 'client_vis', hidden: true });
+    net.onDisconnect({ reason: 'close' });
+    const afterDisconnectHidden = pvpClientHidden;
+
+    // returnToLobby clears pvpClientHidden
+    startHostMatch();
+    net.onMessage({ t: 'client_vis', hidden: true });
+    returnToLobby();
+    const afterLobbyHidden = pvpClientHidden;
+
+    ({
+      frozenOnClientHide,
+      pauseMsg1,
+      waitTitleClientHide,
+      tickFrozen: tickWhileClientHidden === tickStart,
+      frozenBothHidden,
+      pauseMsgBoth,
+      frozenOnlyHostBack,
+      pauseMsgOnlyHostBack,
+      frozenBothBack,
+      pauseMsgResume,
+      frozenOnlyClientBack,
+      pauseReasonOnlyClientBack,
+      beforeResetHidden,
+      afterResetHidden,
+      afterDisconnectHidden,
+      afterLobbyHidden,
+    });
+  `);
+  assert.deepEqual(JSON.parse(JSON.stringify(hRes)), {
+    frozenOnClientHide: true,
+    pauseMsg1: { t: 'link_pause', paused: true, reason: 'client_hidden' },
+    waitTitleClientHide: '对手切到后台，对局已暂停',
+    tickFrozen: true,
+    frozenBothHidden: true,
+    pauseMsgBoth: { t: 'link_pause', paused: true, reason: 'host_hidden' },
+    frozenOnlyHostBack: true,
+    pauseMsgOnlyHostBack: { t: 'link_pause', paused: true, reason: 'client_hidden' },
+    frozenBothBack: false,
+    pauseMsgResume: { t: 'link_pause', paused: false },
+    frozenOnlyClientBack: true,
+    pauseReasonOnlyClientBack: 'host_hidden',
+    beforeResetHidden: true,
+    afterResetHidden: false,
+    afterDisconnectHidden: false,
+    afterLobbyHidden: false,
+  });
+});

@@ -558,6 +558,8 @@ let pvpLinkStalled = false;
 let pvpDisconnected = false;
 let pvpRemotePaused = false;
 let pvpRemotePauseReason = '';
+let pvpClientHidden = false;
+let lastHostPauseReason = '';
 let wasPvpFrozen = false;
 let pvpTransitionRemainingMs = 0;
 let pvpTransitionStartedAt = 0;
@@ -627,11 +629,18 @@ function isTabHidden() {
 }
 
 function isPvpHostFrozen() {
-  return mode === 'host' && !victoryShown && (pvpLinkStalled || isTabHidden());
+  return mode === 'host' && !victoryShown && (pvpLinkStalled || isTabHidden() || pvpClientHidden);
 }
 
 function isPvpClientFrozen() {
-  return mode === 'client' && !victoryShown && (pvpLinkStalled || pvpRemotePaused);
+  return mode === 'client' && !victoryShown && (pvpLinkStalled || pvpRemotePaused || isTabHidden());
+}
+
+function getHostPauseReason() {
+  if (isTabHidden()) return 'host_hidden';
+  if (pvpClientHidden) return 'client_hidden';
+  if (pvpLinkStalled) return 'peer_stalled';
+  return '';
 }
 
 function isPvpFrozen() {
@@ -713,6 +722,8 @@ function resetPvpRuntimeState() {
   pvpDisconnected = false;
   pvpRemotePaused = false;
   pvpRemotePauseReason = '';
+  pvpClientHidden = false;
+  lastHostPauseReason = '';
   wasPvpFrozen = false;
   pvpTransitionRemainingMs = 0;
   pvpTransitionStartedAt = 0;
@@ -750,7 +761,8 @@ function updatePvpNetUI() {
 
   const rttValid = typeof net.rttMs === 'number' && Number.isFinite(net.rttMs) && net.rttMs >= 0;
   const rttText = rttValid ? `${net.rttMs}ms` : '--';
-  const hostHidden = mode === 'host' && isTabHidden();
+  const localHidden = isTabHidden();
+  const hostSeesClientHidden = mode === 'host' && pvpClientHidden;
   const frozen = !victoryShown && isPvpFrozen();
 
   let dotState = 'pending';
@@ -759,15 +771,23 @@ function updatePvpNetUI() {
   if (pvpDisconnected || (!net.connected && net.linkState === 'disconnected')) {
     dotState = 'offline';
     label = '连接已断开 · RTT --';
-  } else if (hostHidden && !victoryShown) {
+  } else if (localHidden && !victoryShown) {
     dotState = 'paused';
-    label = `房主后台暂停 · RTT ${rttText}`;
+    label = `已切后台暂停 · RTT ${rttText}`;
   } else if (pvpLinkStalled && !victoryShown) {
     dotState = 'stalled';
     label = '等待响应 · RTT --';
+  } else if (hostSeesClientHidden && !victoryShown) {
+    dotState = 'paused';
+    label = `对手已切后台 · RTT ${rttText}`;
   } else if (mode === 'client' && pvpRemotePaused && !victoryShown) {
     dotState = 'paused';
-    label = `${pvpRemotePauseReason === 'host_hidden' ? '房主已切后台' : '房主等待恢复'} · RTT ${rttText}`;
+    const pauseLabel = pvpRemotePauseReason === 'host_hidden'
+      ? '对手已切后台'
+      : pvpRemotePauseReason === 'client_hidden'
+        ? '已切后台暂停'
+        : '等待恢复';
+    label = `${pauseLabel} · RTT ${rttText}`;
   } else if (rttValid) {
     dotState = net.rttMs >= 180 ? 'warn' : 'ok';
     label = `RTT ${rttText}`;
@@ -788,18 +808,26 @@ function updatePvpNetUI() {
   let waitTitle = '';
   let waitDesc = '';
   if (frozen) {
-    if (hostHidden) {
+    if (localHidden) {
       waitTag = '后台已暂停';
-      waitTitle = '已切到后台，对局暂停';
+      waitTitle = '你已切出，对局已暂停';
       waitDesc = '回到前台且对方连接正常后自动恢复，不会重置比分或回合。';
+    } else if (hostSeesClientHidden) {
+      waitTag = '对手暂停';
+      waitTitle = '对手切到后台，对局已暂停';
+      waitDesc = '对手回到前台且连接正常后自动恢复，不会重置比分或回合。';
     } else if (pvpLinkStalled) {
       waitTag = '连接等待中';
       waitTitle = '等待对手响应...';
       waitDesc = '数据通道暂时无心跳，已冻结当前进度；恢复后自动继续。';
-    } else if (pvpRemotePauseReason === 'host_hidden') {
-      waitTag = '房主暂停';
-      waitTitle = '房主已切到后台';
-      waitDesc = '房主回到页面后自动继续当前进度，不会重置比分。';
+    } else if (mode === 'client' && pvpRemotePauseReason === 'host_hidden') {
+      waitTag = '对手暂停';
+      waitTitle = '对手切到后台，对局已暂停';
+      waitDesc = '对手回到前台且连接正常后自动恢复，不会重置比分或回合。';
+    } else if (mode === 'client' && pvpRemotePauseReason === 'client_hidden') {
+      waitTag = '后台已暂停';
+      waitTitle = '你已切出，对局已暂停';
+      waitDesc = '回到前台且对方连接正常后自动恢复，不会重置比分或回合。';
     } else {
       waitTag = '等待恢复';
       waitTitle = '等待房主恢复对局...';
@@ -906,7 +934,17 @@ function schedulePvpRoundTransition(delayMs) {
 function syncPvpFreezeState(nowMs = performance.now()) {
   if (mode !== 'host' && mode !== 'client') return false;
   const frozen = isPvpFrozen();
-  if (frozen === wasPvpFrozen) return frozen;
+  if (frozen === wasPvpFrozen) {
+    if (frozen && mode === 'host') {
+      const reason = getHostPauseReason();
+      if (reason && reason !== lastHostPauseReason) {
+        lastHostPauseReason = reason;
+        net.send({ t: 'link_pause', paused: true, reason });
+      }
+      updatePvpNetUI();
+    }
+    return frozen;
+  }
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : performance.now();
 
   if (frozen && !wasPvpFrozen) {
@@ -919,10 +957,12 @@ function syncPvpFreezeState(nowMs = performance.now()) {
         pvpTransitionRemainingMs = Math.max(100, pvpTransitionRemainingMs - elapsed);
         clearRoundTimer();
       }
+      const reason = getHostPauseReason();
+      lastHostPauseReason = reason;
       net.send({
         t: 'link_pause',
         paused: true,
-        reason: isTabHidden() ? 'host_hidden' : 'peer_stalled',
+        reason,
       });
       if (phase === 'countdown') {
         renderCountdownUI(Math.max(1, Math.ceil(roundCountdownRemaining)), true);
@@ -941,6 +981,7 @@ function syncPvpFreezeState(nowMs = performance.now()) {
     lastFrameMs = Math.max(lastFrameMs, now);
     clearAllCombatInputs(false);
     if (mode === 'host') {
+      lastHostPauseReason = '';
       net.send({ t: 'link_pause', paused: false });
       if (pvpTransitionRemainingMs > 0 && phase === 'combat' && world && world.winner !== -1 && world.matchWinner === -1) {
         schedulePvpRoundTransition(pvpTransitionRemainingMs);
@@ -973,6 +1014,8 @@ function showPvpMatchResult({ winnerSide, p1Score = 0, p2Score = 0, reason = '',
   pvpLinkStalled = false;
   pvpRemotePaused = false;
   pvpRemotePauseReason = '';
+  pvpClientHidden = false;
+  lastHostPauseReason = '';
   wasPvpFrozen = false;
   pvpTransitionRemainingMs = 0;
   lastWaitOverlayKey = 'hidden';
@@ -2472,6 +2515,11 @@ function resetMatchHost() {
   clearRoundTimer();
   clearPause();
   clearCountdownState();
+  pvpClientHidden = false;
+  lastHostPauseReason = '';
+  pvpRemotePaused = false;
+  pvpRemotePauseReason = '';
+  wasPvpFrozen = false;
   pvpTransitionRemainingMs = 0;
   lastShopRenderKey = '';
   lastShopGridKey = '';
@@ -2485,6 +2533,7 @@ function resetMatchHost() {
   cancelLocalDrag(false);
   resetCrouch();
   hideRoundBanner();
+  updatePvpNetUI();
   if (ui.victoryModal) {
     ui.victoryModal.classList.add('hidden');
     applyOutcomeClass(ui.victoryModal, null);
@@ -2709,6 +2758,10 @@ net.onDisconnect = (info) => {
   if (mode === 'host' || mode === 'client') {
     pendingClientHello = null;
     hostHelloApplied = false;
+    pvpClientHidden = false;
+    lastHostPauseReason = '';
+    pvpRemotePaused = false;
+    pvpRemotePauseReason = '';
     const reason = info?.reason === 'timeout' ? '对手响应超时' : '对手已掉线';
     if (!victoryShown) {
       const p1Score = renderState?.p1Score ?? renderState?.sc?.[0] ?? 0;
@@ -2772,6 +2825,14 @@ net.onMessage = (msg) => {
   }
 
   if (mode === 'host') {
+    if (msg.t === 'client_vis') {
+      if (!victoryShown) {
+        pvpClientHidden = Boolean(msg.hidden);
+        syncPvpFreezeState();
+        updatePvpNetUI();
+      }
+      return;
+    }
     const hostBlocked = typeof isPvpHostFrozen === 'function' ? isPvpHostFrozen() : false;
     if (msg.t === 'in' && world) {
       if (phase === 'combat' && !hostBlocked) {
@@ -2951,6 +3012,11 @@ net.onMessage = (msg) => {
       clearRoundTimer();
       clearPause();
       clearCountdownState();
+      pvpClientHidden = false;
+      lastHostPauseReason = '';
+      pvpRemotePaused = false;
+      pvpRemotePauseReason = '';
+      wasPvpFrozen = false;
       pvpTransitionRemainingMs = 0;
       lastShopRenderKey = '';
       lastShopGridKey = '';
@@ -2967,6 +3033,7 @@ net.onMessage = (msg) => {
       lastSentCrouch = false;
       lastSentSlot = 0;
       hideRoundBanner();
+      updatePvpNetUI();
       prevSnap = null;
       currSnap = null;
       lastDockArrowId = null;
@@ -3099,19 +3166,21 @@ window.addEventListener('blur', () => {
 });
 
 function handleVisibilityChange() {
+  const hidden = isTabHidden();
   if (mode === 'host') {
-    if (!isTabHidden() && net.connected) {
-      net.sendPingNow();
-    }
+    net.handleVisibilityChange(hidden);
     syncPvpFreezeState();
     updatePvpNetUI();
   } else if (mode === 'client') {
-    if (isTabHidden()) {
+    net.handleVisibilityChange(hidden);
+    if (hidden) {
       cancelLocalDrag(true);
       resetCrouch();
-    } else if (net.connected) {
-      net.sendPingNow();
     }
+    if (net.connected && !victoryShown) {
+      net.send({ t: 'client_vis', hidden });
+    }
+    syncPvpFreezeState();
     updatePvpNetUI();
   }
 }

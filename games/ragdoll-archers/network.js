@@ -6,6 +6,7 @@ const JOIN_TIMEOUT_MS = 10000;
 const PING_INTERVAL_MS = 1000;
 const STALL_THRESHOLD_MS = 3000;
 const LIVENESS_TIMEOUT_MS = 12000;
+const WAKE_GRACE_MS = 2800;
 const HEARTBEAT_TICK_MS = 500;
 const MAX_PENDING_PINGS = 8;
 const PEER_OPTIONS = {
@@ -42,6 +43,7 @@ export class NetworkManager {
     this.pingIntervalMs = PING_INTERVAL_MS;
     this.stallThresholdMs = STALL_THRESHOLD_MS;
     this.livenessTimeoutMs = LIVENESS_TIMEOUT_MS;
+    this.wakeGraceMs = WAKE_GRACE_MS;
     this._sessionId = 0;
     this._sessionStarted = false;
     this._cancelPending = null;
@@ -54,6 +56,9 @@ export class NetworkManager {
     this._pingSeq = 0;
     this._lastPingSentAt = -Infinity;
     this._lastHeardAt = 0;
+    this._wasHidden = false;
+    this._wakeGraceUntil = 0;
+    this._wakeGraceUsed = false;
     this._now = () => (
       typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? performance.now()
@@ -93,6 +98,9 @@ export class NetworkManager {
     this._pingSeq = 0;
     this._lastPingSentAt = -Infinity;
     this._lastHeardAt = 0;
+    this._wasHidden = false;
+    this._wakeGraceUntil = 0;
+    this._wakeGraceUsed = false;
   }
 
   _clearSignalingReconnect() {
@@ -127,6 +135,31 @@ export class NetworkManager {
     return ok;
   }
 
+  handleVisibilityChange(
+    hidden = (typeof document !== 'undefined' && Boolean(document.hidden || document.visibilityState === 'hidden')),
+    now = this._now(),
+  ) {
+    if (hidden) {
+      if (this.connected && this.conn && this.conn.open) {
+        this._wasHidden = true;
+      }
+      return false;
+    }
+    if (!this.connected || !this.conn || !this.conn.open) {
+      this._wasHidden = false;
+      this._wakeGraceUntil = 0;
+      return false;
+    }
+    if (this._wasHidden && !this._wakeGraceUsed) {
+      this._wasHidden = false;
+      this._wakeGraceUsed = true;
+      this._wakeGraceUntil = now + this.wakeGraceMs;
+    } else {
+      this._wasHidden = false;
+    }
+    return this.sendPingNow(now);
+  }
+
   tickLiveness(now = this._now()) {
     if (!this.connected || !this.conn) return;
     if (!this.conn.open) {
@@ -138,7 +171,11 @@ export class NetworkManager {
         this._pendingPings.delete(seq);
       }
     }
-    if (now - this._lastHeardAt >= this.livenessTimeoutMs) {
+    const inWakeGrace = this._wakeGraceUntil > 0 && now < this._wakeGraceUntil;
+    if (this._wakeGraceUntil > 0 && now >= this._wakeGraceUntil) {
+      this._wakeGraceUntil = 0;
+    }
+    if (now - this._lastHeardAt >= this.livenessTimeoutMs && !inWakeGrace) {
       if (this._terminateConn) this._terminateConn('timeout');
       return;
     }
@@ -391,6 +428,7 @@ export class NetworkManager {
       this._clearSignalingReconnect();
       const now = this._now();
       this._clearHeartbeat();
+      this._wasHidden = typeof document !== 'undefined' && Boolean(document.hidden || document.visibilityState === 'hidden');
       this._lastHeardAt = now;
       this.rttMs = null;
       this.connected = true;
@@ -454,6 +492,8 @@ export class NetworkManager {
         if (!Number.isFinite(elapsed) || elapsed < 0) return;
         this.rttMs = Math.round(elapsed);
         this._lastHeardAt = now;
+        this._wakeGraceUntil = 0;
+        this._wakeGraceUsed = false;
         this.linkState = 'healthy';
         this._emitLinkStatus();
         return;
